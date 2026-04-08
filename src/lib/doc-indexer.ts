@@ -194,7 +194,9 @@ export class DocIndexer {
   ): Promise<number> {
     const store = await this.getStore();
     const collectionName = DocIndexer.collectionName(slug, version);
-    const pageUids = this.cache.listPageUids(slug, version);
+    const pageIndex = this.cache.loadPageIndex(slug, version);
+    const pageByUid = new Map(pageIndex.map(page => [page.page_uid, page]));
+    const pageUids = pageIndex.length > 0 ? pageIndex.map(page => page.page_uid) : this.cache.listPageUids(slug, version);
     const desiredPaths = new Set<string>();
 
     let indexed = 0;
@@ -202,7 +204,7 @@ export class DocIndexer {
       const content = this.cache.readPage(slug, version, pageUid);
       if (!content) continue;
 
-      const page = this.cache.findPageByUid(slug, version, pageUid);
+      const page = pageByUid.get(pageUid) ?? null;
       const docPath = page ? normalizeDocPath(page.path) : `${pageUid}.md`;
       desiredPaths.add(docPath);
       const title = page?.title ?? extractTitle(content, pageUid);

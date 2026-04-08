@@ -54,6 +54,10 @@ export interface InstalledLibrary {
   display_name?: string;
   pinned?: boolean;
   index_schema_version?: number;
+  search_status?: "ready" | "indexing" | "failed";
+  indexed_page_count?: number;
+  search_indexed_at?: string;
+  search_error?: string | null;
   legacy_namespace?: string;
   legacy_name?: string;
 }
@@ -72,6 +76,12 @@ type LegacyInstalledLibrary = {
   page_count: number;
   pinned?: boolean;
   index_schema_version?: number;
+};
+
+type CachedPageIndex = {
+  pages: PageRecord[];
+  byUid: Map<string, PageRecord>;
+  byPath: Map<string, PageRecord>;
 };
 
 export function normalizeDocPath(docPath: string): string {
@@ -97,6 +107,7 @@ function legacyPageFilename(pageUid: string): string {
 
 export class LocalCache {
   private cacheDir: string;
+  private pageIndexCache = new Map<string, CachedPageIndex>();
 
   constructor(cacheDir: string) {
     this.cacheDir = cacheDir;
@@ -127,26 +138,22 @@ export class LocalCache {
     const dir = this.docsDir(slug, version);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "page-index.json"), JSON.stringify(pageIndex, null, 2));
+    this.invalidatePageIndexCache(slug, version);
   }
 
   /** Load page-index JSON for a library version */
   loadPageIndex(slug: string, version: string): PageRecord[] {
-    const path = join(this.resolveDocsDir(slug, version), "page-index.json");
-    if (!existsSync(path)) return [];
-    return JSON.parse(readFileSync(path, "utf-8")) as PageRecord[];
+    return this.loadCachedPageIndex(slug, version).pages;
   }
 
   /** Resolve a page metadata record by page UID */
   findPageByUid(slug: string, version: string, pageUid: string): PageRecord | null {
-    return this.loadPageIndex(slug, version)
-      .find(page => page.page_uid === pageUid) ?? null;
+    return this.loadCachedPageIndex(slug, version).byUid.get(pageUid) ?? null;
   }
 
   /** Resolve a page metadata record by canonical doc path */
   findPageByPath(slug: string, version: string, docPath: string): PageRecord | null {
-    const normalized = normalizeDocPath(docPath);
-    return this.loadPageIndex(slug, version)
-      .find(page => normalizeDocPath(page.path) === normalized) ?? null;
+    return this.loadCachedPageIndex(slug, version).byPath.get(normalizeDocPath(docPath)) ?? null;
   }
 
   /** Save a page as markdown file */
@@ -194,6 +201,7 @@ export class LocalCache {
     if (existsSync(dir)) {
       rmSync(dir, { recursive: true, force: true });
     }
+    this.invalidatePageIndexCache(slug, version);
   }
 
   createTempInstallDir(slug: string, version: string): string {
@@ -217,6 +225,7 @@ export class LocalCache {
     }
 
     renameSync(stagedDocsDir, finalDir);
+    this.invalidatePageIndexCache(slug, version);
   }
 
   backupVersion(slug: string, version: string): string | null {
@@ -242,6 +251,7 @@ export class LocalCache {
       renameSync(backupDir, finalDir);
     }
 
+    this.invalidatePageIndexCache(slug, version);
     this.cleanupTempPath(dirname(backupDir));
   }
 
@@ -337,9 +347,46 @@ export class LocalCache {
     return join(this.resolveDocsDir(slug, version), "pages");
   }
 
+  private pageIndexCacheKey(slug: string, version: string): string {
+    return `${slug}@@${version}`;
+  }
+
+  private invalidatePageIndexCache(slug: string, version: string): void {
+    this.pageIndexCache.delete(this.pageIndexCacheKey(slug, version));
+  }
+
+  private loadCachedPageIndex(slug: string, version: string): CachedPageIndex {
+    const cacheKey = this.pageIndexCacheKey(slug, version);
+    const cached = this.pageIndexCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const path = join(this.resolveDocsDir(slug, version), "page-index.json");
+    const pages = existsSync(path)
+      ? (JSON.parse(readFileSync(path, "utf-8")) as PageRecord[])
+      : [];
+    const byUid = new Map<string, PageRecord>();
+    const byPath = new Map<string, PageRecord>();
+
+    for (const page of pages) {
+      byUid.set(page.page_uid, page);
+      byPath.set(normalizeDocPath(page.path), page);
+    }
+
+    const next = { pages, byUid, byPath };
+    this.pageIndexCache.set(cacheKey, next);
+    return next;
+  }
+
   private normalizeInstalledLibrary(entry: InstalledLibrary | LegacyInstalledLibrary): InstalledLibrary {
     if ("slug" in entry && entry.slug) {
-      return entry;
+      return {
+        ...entry,
+        search_status: entry.search_status ?? "ready",
+        indexed_page_count: entry.indexed_page_count ?? entry.page_count,
+        search_error: entry.search_error ?? null,
+      };
     }
 
     if (!("namespace" in entry) || !("name" in entry)) {
@@ -355,6 +402,9 @@ export class LocalCache {
       page_count: entry.page_count,
       pinned: entry.pinned,
       index_schema_version: entry.index_schema_version,
+      search_status: "ready",
+      indexed_page_count: entry.page_count,
+      search_error: null,
       legacy_namespace: entry.namespace,
       legacy_name: entry.name,
     };

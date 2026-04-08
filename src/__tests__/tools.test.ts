@@ -440,6 +440,114 @@ describe("Tool logic", () => {
       expect(downloadCalls).toBe(0);
     });
 
+    it("rebuilds the local search index when docs are installed but search is not ready", async () => {
+      cache.savePageIndex("widgets", "1.2.3", [{
+        page_uid: "guide",
+        path: "guides/getting-started.md",
+        title: "Getting Started",
+        url: "https://example.com/guides/getting-started",
+        checksum: "sha256:page",
+        bytes: 42,
+        headings: ["Getting Started"],
+        updated_at: "2026-03-12T00:00:00Z",
+      }]);
+      cache.savePage("widgets", "1.2.3", "guide", "# Getting Started\n\nResume indexing from local files.");
+      cache.addInstalled({
+        slug: "widgets",
+        version: "1.2.3",
+        profile: "full",
+        installed_at: "2026-03-12T00:00:00Z",
+        manifest_checksum: "sha256:manifest",
+        page_count: 1,
+        search_status: "failed",
+        indexed_page_count: 0,
+        search_error: "previous run stopped",
+      });
+
+      let downloadCalls = 0;
+      deps.registryClient = {
+        resolve: async () => ({
+          data: {
+            library: {
+              slug: "widgets",
+              display_name: "Acme Widgets",
+              aliases: ["widgets"],
+              homepage_url: "https://example.com",
+              default_version: "1.2.3",
+            },
+            version: {
+              version: "1.2.3",
+              channel: "stable",
+              generated_at: "2026-03-12T00:00:00Z",
+              manifest_checksum: "sha256:manifest",
+            },
+          },
+          meta: { cursor: null },
+        }),
+        getManifest: async () => ({
+          data: {
+            schema_version: "1.0",
+            slug: "widgets",
+            display_name: "Acme Widgets",
+            version: "1.2.3",
+            channel: "stable",
+            generated_at: "2026-03-12T00:00:00Z",
+            doc_count: 1,
+            source: null,
+            page_index: {
+              url: "/api/v1/libraries/acme/widgets/versions/1.2.3/page-index",
+              sha256: null,
+            },
+            profiles: {},
+            source_policy: {
+              license_name: "MIT",
+              license_status: "verified",
+              mirror_allowed: true,
+              origin_fetch_allowed: true,
+              attribution_required: false,
+            },
+            provenance: {
+              normalizer_version: "2026-03-12",
+              splitter_version: "v1",
+              manifest_checksum: "sha256:manifest",
+            },
+          },
+          meta: { cursor: null },
+        }),
+        downloadBundle: async () => {
+          downloadCalls++;
+          return Buffer.from("");
+        },
+        getAllPageIndex: async () => {
+          downloadCalls++;
+          return [];
+        },
+      } as unknown as ServerDeps["registryClient"];
+
+      const result = await handleInstallDocs(deps, {
+        library: "widgets",
+        version: "1.2.3",
+      });
+
+      expect(result.content[0].text).toContain("Rebuilt search index");
+      expect(downloadCalls).toBe(0);
+      expect(cache.findInstalled("widgets", "1.2.3")).toMatchObject({
+        search_status: "ready",
+        index_schema_version: expect.any(Number),
+      });
+
+      const search = await handleSearchDocs(deps, {
+        query: "resume indexing",
+        library: "widgets",
+        version: "1.2.3",
+        mode: "fts",
+      });
+      expect(search.structuredContent?.results[0]).toMatchObject({
+        doc_path: "guides/getting-started.md",
+        page_uid: "guide",
+      });
+    });
+
     it("falls back to page fetches when the manifest does not expose a supported bundle", async () => {
       const manifest: Manifest = {
         schema_version: "1.0",
@@ -883,6 +991,58 @@ describe("Tool logic", () => {
           library: "react",
           version: "19.2.0",
           installed_versions: [],
+        },
+      });
+    });
+
+    it("returns SEARCH_INDEX_NOT_READY when docs exist locally but search is not ready", async () => {
+      cache.savePageIndex("react", "19.2.0", [{
+        page_uid: "pg_use_ref",
+        path: "reference/react/useRef.md",
+        title: "useRef",
+        url: "https://react.dev/reference/react/useRef",
+        checksum: "abc123",
+        bytes: 2048,
+        headings: ["useRef"],
+        updated_at: "2026-03-11T00:00:00Z",
+      }]);
+      cache.savePage("react", "19.2.0",
+        "pg_use_ref",
+        "# useRef\n\nUse refs to keep mutable values without re-rendering.",
+      );
+      cache.addInstalled({
+        slug: "react",
+        version: "19.2.0",
+        profile: "full",
+        installed_at: "2026-03-11T00:00:00Z",
+        manifest_checksum: null,
+        page_count: 1,
+        search_status: "failed",
+        indexed_page_count: 0,
+        search_error: "index interrupted",
+      });
+
+      const result = await handleSearchDocs(deps, {
+        query: "mutable values",
+        library: "react",
+        version: "19.2.0",
+        max_results: 5,
+        mode: "fts",
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: "SEARCH_INDEX_NOT_READY",
+          library: "react",
+          version: "19.2.0",
+          installed_versions: [
+            {
+              version: "19.2.0",
+              search_status: "failed",
+              search_error: "index interrupted",
+            },
+          ],
         },
       });
     });

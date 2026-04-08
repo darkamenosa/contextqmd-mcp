@@ -11,7 +11,7 @@ import { dirname, join, posix, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./lib/config.js";
 import { RegistryClient } from "./lib/registry-client.js";
-import { LocalCache, normalizeDocPath } from "./lib/local-cache.js";
+import { LocalCache, normalizeDocPath, type InstalledLibrary } from "./lib/local-cache.js";
 import { DocIndexer, pickHighestVersion, type SearchMode } from "./lib/doc-indexer.js";
 import type { Manifest, ManifestBundle, PageRecord } from "./lib/types.js";
 import { inferLocalDocsSlug, stageLocalDocsPackage } from "./lib/local-docs.js";
@@ -128,7 +128,6 @@ type InstallOutcome = {
   installMethod: InstallMethod;
   profile: "full" | "slim";
   pageCount: number;
-  indexedCount: number;
   manifestChecksum: string | null;
   bundleFormat?: string;
   totalPages?: number;
@@ -158,6 +157,78 @@ function installedVersions(cache: LocalCache, slug: string): string[] {
     .filter(lib => lib.slug === slug)
     .map(lib => lib.version)
     .sort();
+}
+
+function searchStatus(installed: InstalledLibrary): "ready" | "indexing" | "failed" {
+  return installed.search_status ?? "ready";
+}
+
+function isSearchReady(installed: InstalledLibrary): boolean {
+  return searchStatus(installed) === "ready";
+}
+
+function currentPageCount(cache: LocalCache, installed: InstalledLibrary): number {
+  return cache.countPages(installed.slug, installed.version) || installed.page_count;
+}
+
+async function rebuildSearchIndex(
+  deps: ServerDeps,
+  installed: InstalledLibrary,
+  _progressMessage?: string,
+): Promise<number> {
+  const { cache, indexer } = deps;
+  const current = cache.findInstalled(installed.slug, installed.version);
+  const base = { ...(current ?? {}), ...installed } as InstalledLibrary;
+  const pageCount = currentPageCount(cache, base);
+
+  cache.addInstalled({
+    ...base,
+    page_count: pageCount,
+    index_schema_version: 0,
+    search_status: "indexing",
+    indexed_page_count: 0,
+    search_indexed_at: undefined,
+    search_error: null,
+  });
+
+  try {
+    await indexer.removeLibraryVersion(base.slug, base.version);
+    const indexedCount = await indexer.indexLibraryVersion(base.slug, base.version);
+    cache.addInstalled({
+      ...base,
+      page_count: pageCount,
+      index_schema_version: DOC_INDEX_SCHEMA_VERSION,
+      search_status: "ready",
+      indexed_page_count: indexedCount,
+      search_indexed_at: new Date().toISOString(),
+      search_error: null,
+    });
+    return indexedCount;
+  } catch (error) {
+    await indexer.removeLibraryVersion(base.slug, base.version);
+    cache.addInstalled({
+      ...base,
+      page_count: pageCount,
+      index_schema_version: 0,
+      search_status: "failed",
+      indexed_page_count: 0,
+      search_indexed_at: undefined,
+      search_error: (error as Error).message,
+    });
+    throw error;
+  }
+}
+
+function searchStatusDetails(
+  installed: InstalledLibrary[],
+): Array<Record<string, unknown>> {
+  return installed.map(lib => ({
+    version: lib.version,
+    search_status: searchStatus(lib),
+    page_count: lib.page_count,
+    indexed_page_count: lib.indexed_page_count ?? 0,
+    ...(lib.search_error ? { search_error: lib.search_error } : {}),
+  }));
 }
 
 function isSupportedBundle(bundle: ManifestBundle): boolean {
@@ -373,10 +444,11 @@ function validateExtractedBundle(stagedDocsDir: string): { pageCount: number } {
 }
 
 async function ensureCurrentIndexSchema(
-  { cache, indexer }: ServerDeps,
+  deps: ServerDeps,
   library?: string,
   version?: string,
 ): Promise<void> {
+  const { cache } = deps;
   const installed = cache.listInstalled().filter(lib => {
     const matchesLibrary = !library || lib.slug === library;
     const matchesVersion = !version || lib.version === version;
@@ -384,14 +456,13 @@ async function ensureCurrentIndexSchema(
   });
 
   for (const lib of installed) {
+    if (!isSearchReady(lib)) continue;
     if ((lib.index_schema_version ?? 0) >= DOC_INDEX_SCHEMA_VERSION) continue;
-    await indexer.removeLibraryVersion(lib.slug, lib.version);
-    await indexer.indexLibraryVersion(lib.slug, lib.version);
-    cache.addInstalled({
-      ...lib,
-      page_count: cache.countPages(lib.slug, lib.version),
-      index_schema_version: DOC_INDEX_SCHEMA_VERSION,
-    });
+    await rebuildSearchIndex(
+      deps,
+      lib,
+      `Rebuilding local search index for ${lib.slug}@${lib.version}...`,
+    );
   }
 }
 
@@ -521,7 +592,7 @@ async function installFromPageApi(
   slug: string,
   version: string,
   manifest: Manifest,
-): Promise<Omit<InstallOutcome, "indexedCount" | "manifestChecksum">> {
+): Promise<Omit<InstallOutcome, "manifestChecksum">> {
   const { cache, registryClient } = deps;
 
   cache.saveManifest(slug, version, manifest);
@@ -550,7 +621,7 @@ async function installFromBundle(
   version: string,
   manifest: Manifest,
   selectedBundle: { profile: "full" | "slim"; bundle: ManifestBundle },
-): Promise<Omit<InstallOutcome, "indexedCount" | "manifestChecksum" | "bundleFallbackReason">> {
+): Promise<Omit<InstallOutcome, "manifestChecksum" | "bundleFallbackReason">> {
   const { cache, registryClient } = deps;
   const archivePath = cache.createTempArchivePath(
     slug,
@@ -600,14 +671,14 @@ async function installResolvedVersion(
   version: string,
   manifest?: Manifest,
 ): Promise<InstallOutcome> {
-  const { cache, indexer } = deps;
+  const { cache } = deps;
   const resolvedManifest = manifest ?? (await deps.registryClient.getManifest(slug, version)).data;
   const manifestChecksum = resolvedManifest.provenance?.manifest_checksum ?? null;
   const existingInstall = cache.findInstalled(slug, version);
   const backupDir = existingInstall ? cache.backupVersion(slug, version) : null;
 
   try {
-    let install: Omit<InstallOutcome, "indexedCount" | "manifestChecksum">;
+    let install: Omit<InstallOutcome, "manifestChecksum">;
     let bundleFallbackReason: string | undefined;
     const selectedBundle = selectBundle(resolvedManifest);
 
@@ -621,30 +692,22 @@ async function installResolvedVersion(
     } else {
       install = await installFromPageApi(deps, slug, version, resolvedManifest);
     }
-
-    const indexedCount = await indexer.indexLibraryVersion(slug, version);
     if (backupDir) {
       cache.discardBackup(backupDir);
     }
 
     return {
       ...install,
-      indexedCount,
       manifestChecksum,
       ...(bundleFallbackReason ? { bundleFallbackReason } : {}),
     };
   } catch (error) {
-    await indexer.removeLibraryVersion(slug, version);
     if (backupDir) {
       cache.restoreVersionFromBackup(slug, version, backupDir);
     }
 
     if (existingInstall) {
-      cache.addInstalled({
-        ...existingInstall,
-        page_count: cache.countPages(slug, version),
-        index_schema_version: 0,
-      });
+      cache.addInstalled(existingInstall);
     } else {
       cache.removeVersion(slug, version);
     }
@@ -709,18 +772,18 @@ export async function handleSearchLibraries(
 }
 
 export async function handleInstallDocs(deps: ServerDeps, input: InstallDocsInput): Promise<ToolResult> {
-  const resolved = await deps.registryClient.resolve({
-    query: input.library,
-    version_hint: input.version,
-  });
-  const canonicalLibrary = resolved.data.library.slug;
-  const targetVersion = resolved.data.version.version;
-  const manifest = (await deps.registryClient.getManifest(canonicalLibrary, targetVersion)).data;
-  const targetChecksum = manifest.provenance?.manifest_checksum ?? null;
+  try {
+    const resolved = await deps.registryClient.resolve({
+      query: input.library,
+      version_hint: input.version,
+    });
+    const canonicalLibrary = resolved.data.library.slug;
+    const targetVersion = resolved.data.version.version;
+    const manifest = (await deps.registryClient.getManifest(canonicalLibrary, targetVersion)).data;
+    const targetChecksum = manifest.provenance?.manifest_checksum ?? null;
 
-  const existing = deps.cache.findInstalled(canonicalLibrary, targetVersion);
-  if (existing) {
-    if (existing.manifest_checksum === targetChecksum) {
+    const existing = deps.cache.findInstalled(canonicalLibrary, targetVersion);
+    if (existing && existing.manifest_checksum === targetChecksum && isSearchReady(existing) && (existing.index_schema_version ?? 0) >= DOC_INDEX_SCHEMA_VERSION) {
       return structuredTextResult(
         `${canonicalLibrary}@${targetVersion} is already installed and current (${existing.page_count} pages, ${existing.profile} mode).`,
         {
@@ -729,51 +792,93 @@ export async function handleInstallDocs(deps: ServerDeps, input: InstallDocsInpu
           changed: false,
           installed: true,
           manifest_checksum: targetChecksum,
+          search_status: searchStatus(existing),
         },
       );
     }
-  }
 
-  const outcome = await installResolvedVersion(deps, canonicalLibrary, targetVersion, manifest);
-  deps.cache.addInstalled({
-    slug: canonicalLibrary,
-    version: targetVersion,
-    profile: outcome.profile,
-    installed_at: new Date().toISOString(),
-    manifest_checksum: outcome.manifestChecksum,
-    page_count: outcome.pageCount,
-    index_schema_version: DOC_INDEX_SCHEMA_VERSION,
-    source_kind: "registry",
-    display_name: resolved.data.library.display_name,
-  });
+    if (existing && existing.manifest_checksum === targetChecksum) {
+      const indexedCount = await rebuildSearchIndex(
+        deps,
+        {
+          ...existing,
+          display_name: resolved.data.library.display_name,
+          source_kind: existing.source_kind ?? "registry",
+        },
+        `Indexing ${currentPageCount(deps.cache, existing)} pages for local search...`,
+      );
 
-  const installLine =
-    outcome.installMethod === "bundle"
-      ? `  Installed from bundle (${outcome.profile}, ${outcome.bundleFormat ?? "tar.gz"})`
-      : `  Installed from page API fallback (${outcome.pageCount}/${outcome.totalPages ?? outcome.pageCount} pages)`;
-  const fallbackLine = outcome.bundleFallbackReason
-    ? `\n  Bundle fallback: ${outcome.bundleFallbackReason}`
-    : "";
-  const actionLine = existing ? "Reinstalled" : "Installed";
+      return structuredTextResult(
+        `Rebuilt search index for ${canonicalLibrary}@${targetVersion}\n  Indexed: ${indexedCount} pages for search`,
+        {
+          library: canonicalLibrary,
+          version: targetVersion,
+          changed: true,
+          reinstall: false,
+          resumed_index: true,
+          page_count: currentPageCount(deps.cache, existing),
+          indexed_count: indexedCount,
+          manifest_checksum: targetChecksum,
+          search_status: "ready",
+        },
+      );
+    }
 
-  return structuredTextResult(
-    `${actionLine} ${canonicalLibrary}@${targetVersion}\n` +
-    `${installLine}\n` +
-    `  Indexed: ${outcome.indexedCount} pages for search${fallbackLine}`,
-    {
-      library: canonicalLibrary,
+    const outcome = await installResolvedVersion(deps, canonicalLibrary, targetVersion, manifest);
+    const installedRecord = {
+      ...(existing ?? {}),
+      slug: canonicalLibrary,
       version: targetVersion,
-      changed: true,
-      reinstall: Boolean(existing),
-      install_method: outcome.installMethod,
       profile: outcome.profile,
-      page_count: outcome.pageCount,
-      indexed_count: outcome.indexedCount,
+      installed_at: new Date().toISOString(),
       manifest_checksum: outcome.manifestChecksum,
-      ...(outcome.bundleFormat ? { bundle_format: outcome.bundleFormat } : {}),
-      ...(outcome.bundleFallbackReason ? { bundle_fallback_reason: outcome.bundleFallbackReason } : {}),
-    },
-  );
+      page_count: outcome.pageCount,
+      index_schema_version: 0,
+      source_kind: "registry" as const,
+      display_name: resolved.data.library.display_name,
+      search_status: "indexing" as const,
+      indexed_page_count: 0,
+      search_indexed_at: undefined,
+      search_error: null,
+    };
+    deps.cache.addInstalled(installedRecord);
+    const indexedCount = await rebuildSearchIndex(
+      deps,
+      installedRecord,
+      `Indexing ${outcome.pageCount} pages for local search...`,
+    );
+
+    const installLine =
+      outcome.installMethod === "bundle"
+        ? `  Installed from bundle (${outcome.profile}, ${outcome.bundleFormat ?? "tar.gz"})`
+        : `  Installed from page API fallback (${outcome.pageCount}/${outcome.totalPages ?? outcome.pageCount} pages)`;
+    const fallbackLine = outcome.bundleFallbackReason
+      ? `\n  Bundle fallback: ${outcome.bundleFallbackReason}`
+      : "";
+    const actionLine = existing ? "Reinstalled" : "Installed";
+
+    return structuredTextResult(
+      `${actionLine} ${canonicalLibrary}@${targetVersion}\n` +
+      `${installLine}\n` +
+      `  Indexed: ${indexedCount} pages for search${fallbackLine}`,
+      {
+        library: canonicalLibrary,
+        version: targetVersion,
+        changed: true,
+        reinstall: Boolean(existing),
+        install_method: outcome.installMethod,
+        profile: outcome.profile,
+        page_count: outcome.pageCount,
+        indexed_count: indexedCount,
+        manifest_checksum: outcome.manifestChecksum,
+        search_status: "ready",
+        ...(outcome.bundleFormat ? { bundle_format: outcome.bundleFormat } : {}),
+        ...(outcome.bundleFallbackReason ? { bundle_fallback_reason: outcome.bundleFallbackReason } : {}),
+      },
+    );
+  } catch (error) {
+    return errorResult((error as Error).message, "INSTALL_FAILED");
+  }
 }
 
 export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput): Promise<ToolResult> {
@@ -789,7 +894,10 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
   }
 
   if (library) {
-    const matchingVersions = installedVersions(cache, library);
+    const matchingInstalls = installed.filter(lib =>
+      lib.slug === library && (!input.version || lib.version === input.version),
+    );
+    const matchingVersions = matchingInstalls.map(lib => lib.version).sort();
     const requestedInstalled = input.version
       ? matchingVersions.includes(input.version)
       : matchingVersions.length > 0;
@@ -805,8 +913,35 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
         },
       );
     }
+
+    const readyInstalls = matchingInstalls.filter(isSearchReady);
+    if (readyInstalls.length === 0) {
+      return errorResult(
+        input.version
+          ? `${library}@${input.version} is installed, but its local search index is not ready yet. Rerun install_docs to resume indexing.`
+          : `${library} is installed, but none of its local search indexes are ready yet. Rerun install_docs to resume indexing.`,
+        "SEARCH_INDEX_NOT_READY",
+        {
+          library,
+          ...(input.version ? { version: input.version } : {}),
+          installed_versions: searchStatusDetails(matchingInstalls),
+        },
+      );
+    }
   } else if (installed.length === 0) {
     return structuredTextResult("No documentation packages installed. Use install_docs first.", { results: [] });
+  } else if (!installed.some(isSearchReady)) {
+    return structuredTextResult(
+      "Documentation packages are installed, but none of their local search indexes are ready yet.",
+      {
+        results: [],
+        pending: installed.map(lib => ({
+          library: lib.slug,
+          version: lib.version,
+          search_status: searchStatus(lib),
+        })),
+      },
+    );
   }
 
   await ensureCurrentIndexSchema(deps, library, input.version);
@@ -928,15 +1063,18 @@ export function handleListInstalledDocs(deps: ServerDeps): ToolResult {
     version: lib.version,
     profile: lib.profile,
     page_count: lib.page_count,
+    search_status: searchStatus(lib),
+    indexed_page_count: lib.indexed_page_count ?? 0,
     installed_at: lib.installed_at,
     manifest_checksum: lib.manifest_checksum,
     source_kind: lib.source_kind ?? "registry",
+    ...(lib.search_error ? { search_error: lib.search_error } : {}),
     ...(lib.source_paths ? { source_paths: lib.source_paths } : {}),
     ...(lib.display_name ? { display_name: lib.display_name } : {}),
   }));
 
   const lines = results.map(result =>
-    `- ${result.library}@${result.version} (${result.source_kind === "local" ? "local" : result.profile}, ${result.page_count} pages)`,
+    `- ${result.library}@${result.version} (${result.source_kind === "local" ? "local" : result.profile}, ${result.page_count} pages, ${result.search_status === "ready" ? "search ready" : `search ${result.search_status}`})`,
   );
 
   return structuredTextResult(`Installed documentation packages:\n\n${lines.join("\n")}`, {
@@ -989,13 +1127,32 @@ export async function handleUpdateDocs(
       const targetChecksum = manifest.data.provenance?.manifest_checksum ?? null;
       const versionChanged = targetVersion !== lib.version;
       const checksumChanged = targetChecksum !== lib.manifest_checksum;
+      const searchCurrent = isSearchReady(lib) && (lib.index_schema_version ?? 0) >= DOC_INDEX_SCHEMA_VERSION;
 
-      if (!versionChanged && !checksumChanged) {
+      if (!versionChanged && !checksumChanged && searchCurrent) {
         messages.push(`${lib.slug}@${lib.version}: already up to date`);
         results.push({
           library: lib.slug,
           version: lib.version,
           status: "unchanged",
+          manifest_checksum: targetChecksum,
+        });
+        continue;
+      }
+
+      if (!versionChanged && !checksumChanged) {
+        const indexedCount = await rebuildSearchIndex(
+          deps,
+          lib,
+          `Indexing ${currentPageCount(cache, lib)} pages for local search...`,
+        );
+        messages.push(`${lib.slug}@${lib.version}: rebuilt local search index (${indexedCount} pages)`);
+        results.push({
+          library: lib.slug,
+          version: lib.version,
+          status: "reindexed",
+          page_count: currentPageCount(cache, lib),
+          indexed_count: indexedCount,
           manifest_checksum: targetChecksum,
         });
         continue;
@@ -1007,6 +1164,25 @@ export async function handleUpdateDocs(
         targetVersion,
         manifest.data,
       );
+      const installedRecord = {
+        ...lib,
+        version: targetVersion,
+        installed_at: new Date().toISOString(),
+        manifest_checksum: installOutcome.manifestChecksum,
+        page_count: installOutcome.pageCount,
+        profile: installOutcome.profile,
+        index_schema_version: 0,
+        search_status: "indexing" as const,
+        indexed_page_count: 0,
+        search_indexed_at: undefined,
+        search_error: null,
+      };
+      cache.addInstalled(installedRecord);
+      const indexedCount = await rebuildSearchIndex(
+        deps,
+        installedRecord,
+        `Indexing ${installOutcome.pageCount} pages for local search...`,
+      );
 
       if (versionChanged) {
         await indexer.removeLibraryVersion(lib.slug, lib.version);
@@ -1014,21 +1190,11 @@ export async function handleUpdateDocs(
         cache.removeInstalled(lib.slug, lib.version);
       }
 
-      cache.addInstalled({
-        ...lib,
-        version: targetVersion,
-        installed_at: new Date().toISOString(),
-        manifest_checksum: installOutcome.manifestChecksum,
-        page_count: installOutcome.pageCount,
-        profile: installOutcome.profile,
-        index_schema_version: DOC_INDEX_SCHEMA_VERSION,
-      });
-
       let message = `${lib.slug}: ${lib.version} → ${targetVersion}`;
       if (!versionChanged) {
         message = `${lib.slug}@${lib.version}: refreshed in place`;
       }
-      message += ` (${installOutcome.pageCount} pages, ${installOutcome.indexedCount} indexed via ${installOutcome.installMethod})`;
+      message += ` (${installOutcome.pageCount} pages, ${indexedCount} indexed via ${installOutcome.installMethod})`;
       if (installOutcome.bundleFallbackReason) {
         message += ` [bundle fallback: ${installOutcome.bundleFallbackReason}]`;
       }
@@ -1041,7 +1207,7 @@ export async function handleUpdateDocs(
         install_method: installOutcome.installMethod,
         profile: installOutcome.profile,
         page_count: installOutcome.pageCount,
-        indexed_count: installOutcome.indexedCount,
+        indexed_count: indexedCount,
         manifest_checksum: installOutcome.manifestChecksum,
         ...(installOutcome.bundleFormat ? { bundle_format: installOutcome.bundleFormat } : {}),
         ...(installOutcome.bundleFallbackReason ? { bundle_fallback_reason: installOutcome.bundleFallbackReason } : {}),

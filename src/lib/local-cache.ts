@@ -58,6 +58,10 @@ export interface InstalledLibrary {
   indexed_page_count?: number;
   search_indexed_at?: string;
   search_error?: string | null;
+  embedding_status?: "ready" | "pending" | "indexing" | "failed";
+  embedded_page_count?: number;
+  embedding_indexed_at?: string;
+  embedding_error?: string | null;
   legacy_namespace?: string;
   legacy_name?: string;
 }
@@ -386,6 +390,9 @@ export class LocalCache {
         search_status: entry.search_status ?? "ready",
         indexed_page_count: entry.indexed_page_count ?? entry.page_count,
         search_error: entry.search_error ?? null,
+        embedding_status: entry.embedding_status ?? "pending",
+        embedded_page_count: entry.embedded_page_count ?? 0,
+        embedding_error: entry.embedding_error ?? null,
       };
     }
 
@@ -405,6 +412,9 @@ export class LocalCache {
       search_status: "ready",
       indexed_page_count: entry.page_count,
       search_error: null,
+      embedding_status: "pending",
+      embedded_page_count: 0,
+      embedding_error: null,
       legacy_namespace: entry.namespace,
       legacy_name: entry.name,
     };

@@ -12,6 +12,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import {
   createStore,
   extractSnippet,
@@ -26,6 +27,13 @@ export interface IndexedPage {
   pageUid: string;
   title: string;
   path: string;
+}
+
+export interface CollectionEmbeddingStats {
+  totalDocuments: number;
+  embeddedDocuments: number;
+  documentsMissingEmbeddings: number;
+  hasVectorIndex: boolean;
 }
 
 /** Search mode for docs queries */
@@ -148,8 +156,10 @@ export function classifyQuery(query: string): SearchMode {
 export class DocIndexer {
   private storePromise: Promise<QMDStore>;
   private cache: LocalCache;
+  private dbPath: string;
 
   constructor(dbPath: string, cache: LocalCache) {
+    this.dbPath = dbPath;
     this.storePromise = createStore({
       dbPath,
       config: { collections: {} },
@@ -317,10 +327,46 @@ export class DocIndexer {
   }
 
   /** Generate vector embeddings for documents that need them */
-  async embed(onProgress?: (info: EmbedProgress) => void): Promise<{ chunksEmbedded: number }> {
+  async embed(onProgress?: (info: EmbedProgress) => void): Promise<{ docsProcessed: number; chunksEmbedded: number; errors: number }> {
     const store = await this.storePromise;
     const result = await store.embed({ onProgress });
-    return { chunksEmbedded: result.chunksEmbedded };
+    return {
+      docsProcessed: result.docsProcessed,
+      chunksEmbedded: result.chunksEmbedded,
+      errors: result.errors,
+    };
+  }
+
+  async getCollectionEmbeddingStats(slug: string, version: string): Promise<CollectionEmbeddingStats> {
+    const db = new DatabaseSync(this.dbPath, { readonly: true });
+    try {
+      const collectionName = DocIndexer.collectionName(slug, version);
+      const counts = db.prepare(`
+        SELECT
+          COUNT(DISTINCT d.hash) as total_documents,
+          COUNT(DISTINCT CASE WHEN v.hash IS NOT NULL THEN d.hash END) as embedded_documents,
+          COUNT(DISTINCT CASE WHEN v.hash IS NULL THEN d.hash END) as missing_documents
+        FROM documents d
+        LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0
+        WHERE d.active = 1 AND d.collection = ?
+      `).get(collectionName) as {
+        total_documents: number;
+        embedded_documents: number;
+        missing_documents: number;
+      };
+      const hasVectorIndex = Boolean(
+        db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vectors_vec'`).get(),
+      );
+
+      return {
+        totalDocuments: counts.total_documents ?? 0,
+        embeddedDocuments: counts.embedded_documents ?? 0,
+        documentsMissingEmbeddings: counts.missing_documents ?? 0,
+        hasVectorIndex,
+      };
+    } finally {
+      db.close();
+    }
   }
 
   /**

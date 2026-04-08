@@ -159,6 +159,15 @@ function installedVersions(cache: LocalCache, slug: string): string[] {
     .sort();
 }
 
+function targetInstalledVersion(cache: LocalCache, slug: string, version?: string): InstalledLibrary | undefined {
+  if (version) {
+    return cache.findInstalled(slug, version);
+  }
+
+  const selectedVersion = pickHighestVersion(installedVersions(cache, slug));
+  return selectedVersion ? cache.findInstalled(slug, selectedVersion) : undefined;
+}
+
 function searchStatus(installed: InstalledLibrary): "ready" | "indexing" | "failed" {
   return installed.search_status ?? "ready";
 }
@@ -167,8 +176,59 @@ function isSearchReady(installed: InstalledLibrary): boolean {
   return searchStatus(installed) === "ready";
 }
 
+function embeddingStatus(installed: InstalledLibrary): "ready" | "pending" | "indexing" | "failed" {
+  return installed.embedding_status ?? "pending";
+}
+
+function isEmbeddingReady(installed: InstalledLibrary): boolean {
+  return embeddingStatus(installed) === "ready";
+}
+
 function currentPageCount(cache: LocalCache, installed: InstalledLibrary): number {
   return cache.countPages(installed.slug, installed.version) || installed.page_count;
+}
+
+async function refreshEmbeddingState(
+  deps: ServerDeps,
+  installed: InstalledLibrary,
+  options: { failedIfPending?: boolean } = {},
+): Promise<InstalledLibrary> {
+  const stats = await deps.indexer.getCollectionEmbeddingStats(installed.slug, installed.version);
+  const ready = stats.totalDocuments > 0 && stats.documentsMissingEmbeddings === 0 && stats.embeddedDocuments > 0;
+  const nextStatus = ready
+    ? "ready"
+    : options.failedIfPending
+      ? "failed"
+      : embeddingStatus(installed) === "failed"
+        ? "failed"
+        : "pending";
+  const next: InstalledLibrary = {
+    ...installed,
+    embedding_status: nextStatus,
+    embedded_page_count: stats.embeddedDocuments,
+    embedding_indexed_at: ready ? (installed.embedding_indexed_at ?? new Date().toISOString()) : undefined,
+    embedding_error: ready
+      ? null
+      : options.failedIfPending
+        ? (installed.embedding_error ?? "Embedding generation did not complete.")
+        : nextStatus === "failed"
+          ? (installed.embedding_error ?? "Embedding generation did not complete.")
+          : null,
+  };
+  deps.cache.addInstalled(next);
+  return next;
+}
+
+async function refreshEmbeddingStates(
+  deps: ServerDeps,
+  installed: InstalledLibrary[],
+  options: { failedIfPending?: boolean } = {},
+): Promise<InstalledLibrary[]> {
+  const refreshed: InstalledLibrary[] = [];
+  for (const lib of installed) {
+    refreshed.push(await refreshEmbeddingState(deps, lib, options));
+  }
+  return refreshed;
 }
 
 async function rebuildSearchIndex(
@@ -228,6 +288,16 @@ function searchStatusDetails(
     page_count: lib.page_count,
     indexed_page_count: lib.indexed_page_count ?? 0,
     ...(lib.search_error ? { search_error: lib.search_error } : {}),
+  }));
+}
+
+function embeddingStatusDetails(installed: InstalledLibrary[]): Array<Record<string, unknown>> {
+  return installed.map(lib => ({
+    version: lib.version,
+    embedding_status: embeddingStatus(lib),
+    page_count: lib.page_count,
+    embedded_page_count: lib.embedded_page_count ?? 0,
+    ...(lib.embedding_error ? { embedding_error: lib.embedding_error } : {}),
   }));
 }
 
@@ -793,6 +863,7 @@ export async function handleInstallDocs(deps: ServerDeps, input: InstallDocsInpu
           installed: true,
           manifest_checksum: targetChecksum,
           search_status: searchStatus(existing),
+          embedding_status: embeddingStatus(existing),
         },
       );
     }
@@ -820,6 +891,7 @@ export async function handleInstallDocs(deps: ServerDeps, input: InstallDocsInpu
           indexed_count: indexedCount,
           manifest_checksum: targetChecksum,
           search_status: "ready",
+          embedding_status: embeddingStatus(existing),
         },
       );
     }
@@ -840,6 +912,10 @@ export async function handleInstallDocs(deps: ServerDeps, input: InstallDocsInpu
       indexed_page_count: 0,
       search_indexed_at: undefined,
       search_error: null,
+      embedding_status: "pending" as const,
+      embedded_page_count: 0,
+      embedding_indexed_at: undefined,
+      embedding_error: null,
     };
     deps.cache.addInstalled(installedRecord);
     const indexedCount = await rebuildSearchIndex(
@@ -872,6 +948,7 @@ export async function handleInstallDocs(deps: ServerDeps, input: InstallDocsInpu
         indexed_count: indexedCount,
         manifest_checksum: outcome.manifestChecksum,
         search_status: "ready",
+        embedding_status: "pending",
         ...(outcome.bundleFormat ? { bundle_format: outcome.bundleFormat } : {}),
         ...(outcome.bundleFallbackReason ? { bundle_fallback_reason: outcome.bundleFallbackReason } : {}),
       },
@@ -894,9 +971,7 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
   }
 
   if (library) {
-    const matchingInstalls = installed.filter(lib =>
-      lib.slug === library && (!input.version || lib.version === input.version),
-    );
+    const matchingInstalls = installed.filter(lib => lib.slug === library);
     const matchingVersions = matchingInstalls.map(lib => lib.version).sort();
     const requestedInstalled = input.version
       ? matchingVersions.includes(input.version)
@@ -914,19 +989,32 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
       );
     }
 
-    const readyInstalls = matchingInstalls.filter(isSearchReady);
-    if (readyInstalls.length === 0) {
+    const targetInstall = targetInstalledVersion(cache, library, input.version);
+    if (!targetInstall || !isSearchReady(targetInstall)) {
       return errorResult(
-        input.version
-          ? `${library}@${input.version} is installed, but its local search index is not ready yet. Rerun install_docs to resume indexing.`
-          : `${library} is installed, but none of its local search indexes are ready yet. Rerun install_docs to resume indexing.`,
+        `${library}@${targetInstall?.version ?? input.version ?? "latest"} is installed, but its local search index is not ready yet. Rerun install_docs to resume indexing.`,
         "SEARCH_INDEX_NOT_READY",
         {
           library,
-          ...(input.version ? { version: input.version } : {}),
+          version: targetInstall?.version ?? input.version,
           installed_versions: searchStatusDetails(matchingInstalls),
         },
       );
+    }
+
+    if (input.mode === "vector" || input.mode === "hybrid") {
+      const embeddedTarget = await refreshEmbeddingState(deps, targetInstall);
+      if (!isEmbeddingReady(embeddedTarget)) {
+        return errorResult(
+          `${library}@${embeddedTarget.version} is installed, but embeddings are not ready yet. Run embed_docs first.`,
+          "EMBEDDINGS_NOT_READY",
+          {
+            library,
+            version: embeddedTarget.version,
+            installed_versions: embeddingStatusDetails([embeddedTarget]),
+          },
+        );
+      }
     }
   } else if (installed.length === 0) {
     return structuredTextResult("No documentation packages installed. Use install_docs first.", { results: [] });
@@ -983,22 +1071,82 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
   });
 }
 
+export async function handleEmbedDocs(deps: ServerDeps): Promise<ToolResult> {
+  const installed = deps.cache.listInstalled();
+  if (installed.length === 0) {
+    return structuredTextResult("No documentation packages installed. Use install_docs first.", {
+      docs_processed: 0,
+      chunks_embedded: 0,
+      errors: 0,
+      results: [],
+    });
+  }
+
+  const notSearchReady = installed.filter(lib => !isSearchReady(lib));
+  if (notSearchReady.length > 0) {
+    return errorResult(
+      "Some installed documentation packages are not ready for embeddings because their local search index is not ready yet. Rerun install_docs first.",
+      "SEARCH_INDEX_NOT_READY",
+      { installed_versions: searchStatusDetails(notSearchReady) },
+    );
+  }
+
+  for (const lib of installed) {
+    deps.cache.addInstalled({
+      ...lib,
+      embedding_status: "indexing",
+      embedding_error: null,
+    });
+  }
+
+  try {
+    const result = await deps.indexer.embed();
+    const refreshed = await refreshEmbeddingStates(deps, deps.cache.listInstalled(), {
+      failedIfPending: result.errors > 0,
+    });
+
+    return structuredTextResult(
+      result.errors > 0
+        ? `Embedding completed with errors.\n  Docs processed: ${result.docsProcessed}\n  Chunks embedded: ${result.chunksEmbedded}\n  Errors: ${result.errors}`
+        : `Embedded ${result.chunksEmbedded} chunks from ${result.docsProcessed} documents.`,
+      {
+        docs_processed: result.docsProcessed,
+        chunks_embedded: result.chunksEmbedded,
+        errors: result.errors,
+        results: refreshed.map(lib => ({
+          library: lib.slug,
+          version: lib.version,
+          embedding_status: embeddingStatus(lib),
+          embedded_page_count: lib.embedded_page_count ?? 0,
+          ...(lib.embedding_error ? { embedding_error: lib.embedding_error } : {}),
+        })),
+      },
+    );
+  } catch (error) {
+    for (const lib of deps.cache.listInstalled()) {
+      if (embeddingStatus(lib) !== "indexing") continue;
+      deps.cache.addInstalled({
+        ...lib,
+        embedding_status: "failed",
+        embedding_error: (error as Error).message,
+      });
+    }
+    return errorResult((error as Error).message, "EMBED_FAILED");
+  }
+}
+
 export async function handleGetDoc(deps: ServerDeps, input: GetDocInput): Promise<ToolResult> {
   const library = normalizeLibrarySlug(input.library);
   if (!library) {
     return errorResult("Error: library must be a canonical slug", "INVALID_LIBRARY");
   }
 
-  let version = input.version;
-  if (!version) {
-    const versions = installedVersions(deps.cache, library);
-    version = pickHighestVersion(versions);
-  }
-  const installed = version ? deps.cache.findInstalled(library, version) : undefined;
+  const installed = targetInstalledVersion(deps.cache, library, input.version);
   if (!installed) {
     const label = input.version ? `${library}@${input.version}` : library;
     return errorResult(`${label} is not installed.`, "NOT_INSTALLED");
   }
+  const version = installed.version;
 
   const lookupCount = (input.doc_path ? 1 : 0) + (input.page_uid ? 1 : 0);
   if (lookupCount !== 1) {
@@ -1050,8 +1198,8 @@ export async function handleGetDoc(deps: ServerDeps, input: GetDocInput): Promis
   });
 }
 
-export function handleListInstalledDocs(deps: ServerDeps): ToolResult {
-  const installed = deps.cache.listInstalled();
+export async function handleListInstalledDocs(deps: ServerDeps): Promise<ToolResult> {
+  const installed = await refreshEmbeddingStates(deps, deps.cache.listInstalled());
   if (installed.length === 0) {
     return structuredTextResult("No documentation packages installed. Use install_docs to add some.", {
       results: [],
@@ -1065,16 +1213,19 @@ export function handleListInstalledDocs(deps: ServerDeps): ToolResult {
     page_count: lib.page_count,
     search_status: searchStatus(lib),
     indexed_page_count: lib.indexed_page_count ?? 0,
+    embedding_status: embeddingStatus(lib),
+    embedded_page_count: lib.embedded_page_count ?? 0,
     installed_at: lib.installed_at,
     manifest_checksum: lib.manifest_checksum,
     source_kind: lib.source_kind ?? "registry",
     ...(lib.search_error ? { search_error: lib.search_error } : {}),
+    ...(lib.embedding_error ? { embedding_error: lib.embedding_error } : {}),
     ...(lib.source_paths ? { source_paths: lib.source_paths } : {}),
     ...(lib.display_name ? { display_name: lib.display_name } : {}),
   }));
 
   const lines = results.map(result =>
-    `- ${result.library}@${result.version} (${result.source_kind === "local" ? "local" : result.profile}, ${result.page_count} pages, ${result.search_status === "ready" ? "search ready" : `search ${result.search_status}`})`,
+    `- ${result.library}@${result.version} (${result.source_kind === "local" ? "local" : result.profile}, ${result.page_count} pages, ${result.search_status === "ready" ? "search ready" : `search ${result.search_status}`}, ${result.embedding_status === "ready" ? "embeddings ready" : `embeddings ${result.embedding_status}`})`,
   );
 
   return structuredTextResult(`Installed documentation packages:\n\n${lines.join("\n")}`, {
@@ -1176,6 +1327,10 @@ export async function handleUpdateDocs(
         indexed_page_count: 0,
         search_indexed_at: undefined,
         search_error: null,
+        embedding_status: "pending" as const,
+        embedded_page_count: 0,
+        embedding_indexed_at: undefined,
+        embedding_error: null,
       };
       cache.addInstalled(installedRecord);
       const indexedCount = await rebuildSearchIndex(
@@ -1209,6 +1364,7 @@ export async function handleUpdateDocs(
         page_count: installOutcome.pageCount,
         indexed_count: indexedCount,
         manifest_checksum: installOutcome.manifestChecksum,
+        embedding_status: "pending",
         ...(installOutcome.bundleFormat ? { bundle_format: installOutcome.bundleFormat } : {}),
         ...(installOutcome.bundleFallbackReason ? { bundle_fallback_reason: installOutcome.bundleFallbackReason } : {}),
       });
@@ -1314,6 +1470,9 @@ async function handleAddLocalDocs(
       source_kind: "local",
       source_paths: staged.sourcePaths,
       display_name: staged.displayName,
+      embedding_status: "pending",
+      embedded_page_count: 0,
+      embedding_error: null,
     });
 
     return structuredTextResult(
@@ -1324,6 +1483,7 @@ async function handleAddLocalDocs(
         source_kind: "local",
         page_count: staged.pageCount,
         indexed_count: indexedCount,
+        embedding_status: "pending",
         source_paths: staged.sourcePaths,
       },
     );
@@ -1470,7 +1630,19 @@ function createServer(deps: ServerDeps): McpServer {
     async () => handleListInstalledDocs(deps),
   );
 
-  // ── Tool 7: remove_docs ───────────────────────────────────────────
+  // ── Tool 7: embed_docs ────────────────────────────────────────────
+  server.registerTool(
+    "embed_docs",
+    {
+      title: "Embed Docs",
+      description:
+        "Generate vector embeddings for installed documentation packages. Run this before explicit vector or hybrid search modes.",
+      inputSchema: {},
+    },
+    async () => handleEmbedDocs(deps),
+  );
+
+  // ── Tool 8: remove_docs ───────────────────────────────────────────
   server.registerTool(
     "remove_docs",
     {
@@ -1487,7 +1659,7 @@ function createServer(deps: ServerDeps): McpServer {
     async (input) => handleRemoveDocs(deps, input),
   );
 
-  // ── Tool 8: add_local_docs ──────────────────────────────────────
+  // ── Tool 9: add_local_docs ──────────────────────────────────────
   server.registerTool(
     "add_local_docs",
     {

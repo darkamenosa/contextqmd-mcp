@@ -16,6 +16,7 @@ import { pathToFileURL } from "node:url";
 import { LocalCache } from "../lib/local-cache.js";
 import { DocIndexer } from "../lib/doc-indexer.js";
 import {
+  handleEmbedDocs,
   handleGetDoc,
   handleInstallDocs,
   isCliEntrypoint,
@@ -100,13 +101,13 @@ describe("Tool logic", () => {
   });
 
   describe("list_installed_docs", () => {
-    it("returns empty message when nothing installed", () => {
-      const result = handleListInstalledDocs(deps);
+    it("returns empty message when nothing installed", async () => {
+      const result = await handleListInstalledDocs(deps);
       expect(result.content[0].text).toContain("No documentation packages installed");
       expect(result.structuredContent).toEqual({ results: [] });
     });
 
-    it("returns installed libraries with details", () => {
+    it("returns installed libraries with details", async () => {
       cache.addInstalled({
                 slug: "nextjs",
         version: "15.1.0",
@@ -126,15 +127,16 @@ describe("Tool logic", () => {
         pinned: true,
       });
 
-      const result = handleListInstalledDocs(deps);
+      const result = await handleListInstalledDocs(deps);
       const installed = result.structuredContent?.results as Array<Record<string, unknown>>;
       expect(installed.length).toBe(2);
       expect(installed[0].library).toBe("nextjs");
       expect(installed[1]).not.toHaveProperty("pinned");
       expect(result.content[0].text).not.toContain("[pinned]");
+      expect(installed[0]).toHaveProperty("embedding_status");
     });
 
-    it("preserves local-doc metadata from the shared cache", () => {
+    it("preserves local-doc metadata from the shared cache", async () => {
       cache.addInstalled({
         slug: "team-docs",
         version: "local",
@@ -146,7 +148,7 @@ describe("Tool logic", () => {
         source_paths: ["/tmp/team-docs"],
       });
 
-      const result = handleListInstalledDocs(deps);
+      const result = await handleListInstalledDocs(deps);
       expect(result.structuredContent).toMatchObject({
         results: [
           {
@@ -156,6 +158,18 @@ describe("Tool logic", () => {
             source_paths: ["/tmp/team-docs"],
           },
         ],
+      });
+    });
+  });
+
+  describe("embed_docs", () => {
+    it("returns an empty result when nothing is installed", async () => {
+      const result = await handleEmbedDocs(deps);
+      expect(result.structuredContent).toEqual({
+        docs_processed: 0,
+        chunks_embedded: 0,
+        errors: 0,
+        results: [],
       });
     });
   });
@@ -1042,6 +1056,31 @@ describe("Tool logic", () => {
               version: "19.2.0",
               search_status: "failed",
               search_error: "index interrupted",
+            },
+          ],
+        },
+      });
+    });
+
+    it("returns EMBEDDINGS_NOT_READY for explicit vector search when only FTS is ready", async () => {
+      const result = await handleSearchDocs(deps, {
+        query: "routing model",
+        library: "nextjs",
+        version: "15.1.0",
+        max_results: 5,
+        mode: "vector",
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: "EMBEDDINGS_NOT_READY",
+          library: "nextjs",
+          version: "15.1.0",
+          installed_versions: [
+            {
+              version: "15.1.0",
+              embedding_status: "pending",
             },
           ],
         },

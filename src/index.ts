@@ -160,7 +160,7 @@ function installedVersions(cache: LocalCache, slug: string): string[] {
 }
 
 function targetInstalledVersion(cache: LocalCache, slug: string, version?: string): InstalledLibrary | undefined {
-  if (version) {
+  if (version && version !== "latest") {
     return cache.findInstalled(slug, version);
   }
 

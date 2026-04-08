@@ -1066,7 +1066,7 @@ describe("Tool logic", () => {
       const result = await handleSearchDocs(deps, {
         query: "routing model",
         library: "nextjs",
-        version: "15.1.0",
+        version: "latest",
         max_results: 5,
         mode: "vector",
       });
@@ -1524,7 +1524,7 @@ describe("Tool logic", () => {
     it("returns a bounded excerpt by doc_path", async () => {
       const result = await handleGetDoc(deps, {
         library: "react",
-        version: "19.2.0",
+        version: "latest",
         doc_path: "reference/react/useRef.md",
         from_line: 5,
         max_lines: 4,

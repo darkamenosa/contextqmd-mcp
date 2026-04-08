@@ -23,6 +23,7 @@ const DEFAULT_EXCERPT_MAX_LINES = 60;
 const DEFAULT_EXPAND_BEFORE = 30;
 const DEFAULT_EXPAND_AFTER = 60;
 const LOCAL_DOCS_VERSION = "local";
+const BUNDLE_LIST_MAX_BUFFER_BYTES = 128 * 1024 * 1024;
 
 export interface ServerDeps {
   registryClient: RegistryClient;
@@ -194,12 +195,14 @@ function bundleArchiveFilename(
 }
 
 type BundleArchiveEntry = {
-  kind: string;
   path: string;
 };
 
 function listBundleEntries(archivePath: string): BundleArchiveEntry[] {
-  const result = spawnSync("tar", ["-tvzf", archivePath], { encoding: "utf8" });
+  const result = spawnSync("tar", ["-tzf", archivePath], {
+    encoding: "utf8",
+    maxBuffer: BUNDLE_LIST_MAX_BUFFER_BYTES,
+  });
   if (result.error) {
     throw new Error(`Failed to inspect bundle archive: ${result.error.message}`);
   }
@@ -211,12 +214,7 @@ function listBundleEntries(archivePath: string): BundleArchiveEntry[] {
     .split("\n")
     .map(line => line.trim())
     .filter(Boolean)
-    .map((line) => {
-      const kind = line[0] ?? "";
-      const parts = line.split(/\s+/);
-      const path = parts.slice(8).join(" ").replace(/^\.\//, "");
-      return { kind, path };
-    })
+    .map(path => ({ path: path.replace(/^\.\//, "") }))
     .filter(entry => entry.path.length > 0);
 }
 
@@ -230,10 +228,6 @@ function ensureSafeBundleEntries(entries: BundleArchiveEntry[]): void {
       normalized.startsWith("/")
     ) {
       throw new Error(`Unsafe bundle entry: ${entry.path}`);
-    }
-
-    if (entry.kind !== "-" && entry.kind !== "d") {
-      throw new Error(`Unsupported bundle entry type for ${entry.path}`);
     }
   }
 }
@@ -377,9 +371,11 @@ function validateExtractedBundle(stagedDocsDir: string): { pageCount: number } {
   }
 
   const expectedFiles = pageIndex.map(page => expectedBundlePageEntry(page)).sort();
+  const expectedFileSet = new Set(expectedFiles);
   const actualFiles = listMarkdownFiles(pagesDir);
-  const missingFiles = expectedFiles.filter(file => !actualFiles.includes(file));
-  const extraFiles = actualFiles.filter(file => !expectedFiles.includes(file));
+  const actualFileSet = new Set(actualFiles);
+  const missingFiles = expectedFiles.filter(file => !actualFileSet.has(file));
+  const extraFiles = actualFiles.filter(file => !expectedFileSet.has(file));
 
   if (missingFiles.length > 0 || extraFiles.length > 0) {
     throw new Error(

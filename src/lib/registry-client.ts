@@ -10,6 +10,9 @@ import type {
   ResolveResponse,
 } from "./types.js";
 
+const PAGE_INDEX_PER_PAGE = 100;
+const MAX_PAGE_INDEX_FETCHES = 10_000;
+
 export class RegistryClient {
   private registryUrl: string;
   private baseUrl: string;
@@ -63,36 +66,40 @@ export class RegistryClient {
     slug: string,
     version: string,
     cursor?: string,
+    perPage = PAGE_INDEX_PER_PAGE,
   ): Promise<ApiResponse<PageRecord[]>> {
-    const params = cursor ? `?cursor=${cursor}` : "";
-    return this.get(`libraries/${slug}/versions/${version}/page-index${params}`);
+    const params = new URLSearchParams();
+    if (cursor) params.set("cursor", cursor);
+    params.set("per_page", String(perPage));
+    return this.get(`libraries/${slug}/versions/${version}/page-index?${params}`);
   }
 
-  /**
-   * Fetch ALL pages from the page-index by following cursor pagination.
-   * The registry paginates at 20 items per page, so libraries with >20
-   * pages require multiple requests. Capped at 100 fetches (2000 pages).
-   */
   async getAllPageIndex(
     slug: string,
     version: string,
   ): Promise<PageRecord[]> {
-    const MAX_PAGE_FETCHES = 100;
     const allPages: PageRecord[] = [];
+    const seenCursors = new Set<string>();
     let cursor: string | undefined;
-    let iterations = 0;
 
-    do {
-      if (++iterations > MAX_PAGE_FETCHES) {
-        console.warn(`[contextqmd] Page index pagination exceeded ${MAX_PAGE_FETCHES} pages, stopping`);
-        break;
-      }
-      const response = await this.getPageIndex(slug, version, cursor);
+    for (let iterations = 0; iterations < MAX_PAGE_INDEX_FETCHES; iterations++) {
+      const response = await this.getPageIndex(slug, version, cursor, PAGE_INDEX_PER_PAGE);
       allPages.push(...response.data);
-      cursor = response.meta.cursor ?? undefined;
-    } while (cursor);
 
-    return allPages;
+      const nextCursor = response.meta.cursor ?? undefined;
+      if (!nextCursor) {
+        return allPages;
+      }
+
+      if (seenCursors.has(nextCursor)) {
+        throw new Error(`Registry page-index pagination repeated cursor for ${slug}@${version}`);
+      }
+
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+
+    throw new Error(`Registry page-index pagination exceeded ${MAX_PAGE_INDEX_FETCHES} requests for ${slug}@${version}`);
   }
 
   async getPageContent(

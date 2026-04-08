@@ -1,6 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RegistryClient } from "../lib/registry-client.js";
 
+function pageRecord(pageUid: string) {
+  return {
+    page_uid: pageUid,
+    path: `${pageUid}.md`,
+    title: pageUid,
+    url: `https://example.test/${pageUid}`,
+    checksum: `sha256:${pageUid}`,
+    bytes: 100,
+    headings: [pageUid],
+    updated_at: "2026-04-08T00:00:00Z",
+  };
+}
+
 describe("RegistryClient", () => {
   const fetchMock = vi.fn<typeof fetch>();
 
@@ -149,5 +162,62 @@ describe("RegistryClient", () => {
       "https://contextqmd.com/api/v1/libraries/nextjs/versions/16.1.6/bundles/full",
       { headers: { Authorization: "Token test-token" } },
     );
+  });
+
+  it("requests page-index with per_page=100 until the cursor is exhausted", async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        data: [pageRecord("page-1")],
+        meta: { cursor: "cursor-1" },
+      }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        data: [pageRecord("page-2")],
+        meta: { cursor: null },
+      }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }));
+
+    const client = new RegistryClient("https://contextqmd.com");
+    const pages = await client.getAllPageIndex("devexpress", "latest");
+
+    expect(pages.map(page => page.page_uid)).toEqual(["page-1", "page-2"]);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "https://contextqmd.com/api/v1/libraries/devexpress/versions/latest/page-index?per_page=100",
+      { headers: { Accept: "application/json" } },
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "https://contextqmd.com/api/v1/libraries/devexpress/versions/latest/page-index?cursor=cursor-1&per_page=100",
+      { headers: { Accept: "application/json" } },
+    );
+  });
+
+  it("fails when page-index pagination repeats the same cursor", async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        data: [pageRecord("page-1")],
+        meta: { cursor: "repeat-me" },
+      }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        data: [pageRecord("page-2")],
+        meta: { cursor: "repeat-me" },
+      }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }));
+
+    const client = new RegistryClient("https://contextqmd.com");
+
+    await expect(client.getAllPageIndex("devexpress", "latest"))
+      .rejects
+      .toThrow("Registry page-index pagination repeated cursor for devexpress@latest");
   });
 });

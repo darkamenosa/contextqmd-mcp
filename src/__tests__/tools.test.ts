@@ -364,6 +364,7 @@ describe("Tool logic", () => {
         manifest_checksum: "sha256:manifest",
         page_count: 1,
         pinned: false,
+        index_schema_version: 2,
       });
 
       let downloadCalls = 0;

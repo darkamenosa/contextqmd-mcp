@@ -71,6 +71,14 @@ describe("LocalCache", () => {
       expect(content).toBe("# Routing");
     });
 
+    it("stores very long page UIDs without hitting filesystem filename limits", () => {
+      const longPageUid = "officefileapi-" + "segment-".repeat(40);
+
+      cache.savePage("devexpress", "latest", longPageUid, "# Long page");
+
+      expect(cache.readPage("devexpress", "latest", longPageUid)).toBe("# Long page");
+    });
+
     it("returns null for missing page", () => {
       expect(cache.readPage("nextjs", "15.1.0", "nonexistent")).toBeNull();
     });

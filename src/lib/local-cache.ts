@@ -3,7 +3,7 @@
  *
  * Manages the local filesystem cache at ~/.cache/contextqmd/
  * Layout:
- *   docs/{slug}/{version}/pages/{page_uid}.md
+ *   docs/{slug}/{version}/pages/{sha256(page_uid)}.md
  *   docs/{slug}/{version}/manifest.json
  *   docs/{slug}/{version}/page-index.json
  *   state/installed.json
@@ -20,6 +20,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { PageRecord } from "./types.js";
 
@@ -84,6 +85,14 @@ function normalizePageUid(pageUid: string): string {
     throw new Error(`Unsafe page_uid: ${pageUid}`);
   }
   return trimmed;
+}
+
+function hashedPageFilename(pageUid: string): string {
+  return `${createHash("sha256").update(normalizePageUid(pageUid)).digest("hex")}.md`;
+}
+
+function legacyPageFilename(pageUid: string): string {
+  return `${normalizePageUid(pageUid)}.md`;
 }
 
 export class LocalCache {
@@ -303,7 +312,12 @@ export class LocalCache {
     options: { existing?: boolean } = {},
   ): string {
     const pagesDir = options.existing ? this.resolvePagesDir(slug, version) : this.pagesDir(slug, version);
-    return join(pagesDir, `${normalizePageUid(pageUid)}.md`);
+    const hashedPath = join(pagesDir, hashedPageFilename(pageUid));
+    if (!options.existing || existsSync(hashedPath)) {
+      return hashedPath;
+    }
+
+    return join(pagesDir, legacyPageFilename(pageUid));
   }
 
   private resolveDocsDir(slug: string, version: string): string {

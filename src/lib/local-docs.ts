@@ -53,6 +53,10 @@ export interface StagedLocalDocs {
   sourcePaths: string[];
 }
 
+function storedPageFilename(pageUid: string): string {
+  return `${sha256Hex(pageUid)}.md`;
+}
+
 export function inferLocalDocsSlug(paths: string[], preferredName?: string): { slug: string; displayName: string } {
   const displayName = (preferredName?.trim() || basename(paths[0] || "local-docs")).trim();
   const slug = slugify(displayName);
@@ -87,7 +91,8 @@ export function stageLocalDocsPackage(
     const pageUid = pageUidFor(input.docPath);
     const title = extractTitle(input.content, basename(input.docPath).replace(/\.md$/, ""));
     const checksum = `sha256:${sha256Hex(input.content)}`;
-    const pagePath = join(pagesDir, `${pageUid}.md`);
+    const bundlePath = storedPageFilename(pageUid);
+    const pagePath = join(pagesDir, bundlePath);
     mkdirSync(dirname(pagePath), { recursive: true });
     writeFileSync(pagePath, input.content);
 
@@ -100,7 +105,7 @@ export function stageLocalDocsPackage(
       bytes: Buffer.byteLength(input.content),
       headings: title ? [title] : [],
       updated_at: generatedAt,
-      bundle_path: `${pageUid}.md`,
+      bundle_path: bundlePath,
     });
 
     if (index === 0 && pageIndex[0].path.length === 0) {

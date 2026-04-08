@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { Command } from "commander";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./lib/config.js";
@@ -295,20 +295,6 @@ function expectedBundlePageEntry(page: PageRecord): string {
   return bundlePageEntry(page.page_uid);
 }
 
-function materializeLocalPageLayout(stagedDocsDir: string, pageIndex: PageRecord[]): void {
-  const pagesDir = join(stagedDocsDir, "pages");
-
-  for (const page of pageIndex) {
-    const sourcePath = join(pagesDir, expectedBundlePageEntry(page));
-    const targetPath = join(pagesDir, bundlePageEntry(page.page_uid));
-
-    if (sourcePath === targetPath) continue;
-
-    mkdirSync(dirname(targetPath), { recursive: true });
-    renameSync(sourcePath, targetPath);
-  }
-}
-
 function assertSafeExtractedTree(path: string): void {
   const stat = lstatSync(path);
   if (stat.isSymbolicLink()) {
@@ -382,8 +368,6 @@ function validateExtractedBundle(stagedDocsDir: string): { pageCount: number } {
       `Bundle archive page set does not match page-index.json (missing: ${missingFiles.join(", ") || "none"}; extra: ${extraFiles.join(", ") || "none"})`,
     );
   }
-
-  materializeLocalPageLayout(stagedDocsDir, pageIndex);
 
   return { pageCount: actualFiles.length };
 }

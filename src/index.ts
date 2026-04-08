@@ -962,6 +962,7 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
   const { cache, indexer } = deps;
   const installed = cache.listInstalled();
   const library = input.library ? (normalizeLibrarySlug(input.library) ?? undefined) : undefined;
+  let resolvedVersion = input.version;
 
   if (input.library && !library) {
       return errorResult(
@@ -973,7 +974,7 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
   if (library) {
     const matchingInstalls = installed.filter(lib => lib.slug === library);
     const matchingVersions = matchingInstalls.map(lib => lib.version).sort();
-    const requestedInstalled = input.version
+    const requestedInstalled = input.version && input.version !== "latest"
       ? matchingVersions.includes(input.version)
       : matchingVersions.length > 0;
 
@@ -990,6 +991,7 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
     }
 
     const targetInstall = targetInstalledVersion(cache, library, input.version);
+    resolvedVersion = targetInstall?.version;
     if (!targetInstall || !isSearchReady(targetInstall)) {
       return errorResult(
         `${library}@${targetInstall?.version ?? input.version ?? "latest"} is installed, but its local search index is not ready yet. Rerun install_docs to resume indexing.`,
@@ -1032,11 +1034,11 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
     );
   }
 
-  await ensureCurrentIndexSchema(deps, library, input.version);
+  await ensureCurrentIndexSchema(deps, library, resolvedVersion);
 
   const results = await indexer.search(input.query, {
     library,
-    version: input.version,
+    version: resolvedVersion,
     maxResults: input.max_results ?? 5,
     mode: input.mode ?? "auto",
   });

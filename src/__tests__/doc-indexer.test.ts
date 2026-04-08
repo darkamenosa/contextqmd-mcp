@@ -173,6 +173,22 @@ describe("DocIndexer", () => {
       expect(results.length).toBeGreaterThan(0);
       expect(results[0].searchMode).toBe("fts");
     });
+
+    it("passes raw FTS queries through to QMD", async () => {
+      const stubIndexer = createSdkStubIndexer(cache, {
+        searchFTS: vi.fn(() => [{
+          displayPath: "nextjs__15.1.0/routing.md",
+          title: "Routing",
+          score: 0.9,
+          body: "# Routing\n\nReal-time updates avoid polling.",
+        }]),
+      });
+
+      await stubIndexer.searchFTS('real-time -polling', { library: "nextjs", version: "15.1.0" });
+
+      const store = await (stubIndexer as unknown as { storePromise: Promise<{ searchFTS: ReturnType<typeof vi.fn> }> }).storePromise;
+      expect(store.searchFTS).toHaveBeenCalledWith("real-time -polling", 20, "nextjs__15.1.0");
+    });
   });
 
   describe("query-centered snippets", () => {

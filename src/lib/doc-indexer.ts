@@ -338,7 +338,7 @@ export class DocIndexer {
   }
 
   async getCollectionEmbeddingStats(slug: string, version: string): Promise<CollectionEmbeddingStats> {
-    const db = new DatabaseSync(this.dbPath, { readonly: true });
+    const db = new DatabaseSync(this.dbPath, { readOnly: true });
     try {
       const collectionName = DocIndexer.collectionName(slug, version);
       const counts = db.prepare(`

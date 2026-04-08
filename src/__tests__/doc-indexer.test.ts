@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { LocalCache } from "../lib/local-cache.js";
 import { DocIndexer, classifyQuery, type SearchMode } from "../lib/doc-indexer.js";
+import type { PageRecord } from "../lib/types.js";
 
 function createSdkStubIndexer(
   cache: LocalCache,
@@ -51,8 +52,26 @@ describe("DocIndexer", () => {
     rmSync(cacheDir, { recursive: true, force: true });
   });
 
+  function savePageIndex(slug: string, version: string, pages: Array<{ page_uid: string; path?: string; title?: string }>) {
+    const pageIndex: PageRecord[] = pages.map(page => ({
+      page_uid: page.page_uid,
+      path: page.path ?? `${page.page_uid}.md`,
+      title: page.title ?? page.page_uid,
+      url: `https://example.test/${page.page_uid}`,
+      checksum: `sha256:${page.page_uid}`,
+      bytes: 100,
+      headings: [page.title ?? page.page_uid],
+      updated_at: "2026-03-12T00:00:00Z",
+    }));
+    cache.savePageIndex(slug, version, pageIndex);
+  }
+
   describe("indexLibraryVersion", () => {
     it("indexes all pages from cache into QMD store", async () => {
+      savePageIndex("nextjs", "15.1.0", [
+        { page_uid: "getting-started" },
+        { page_uid: "routing" },
+      ]);
       cache.savePage("nextjs", "15.1.0", "getting-started", "# Getting Started\n\nLearn how to use Next.js for server-side rendering.");
       cache.savePage("nextjs", "15.1.0", "routing", "# Routing\n\nNext.js uses file-based routing.");
 
@@ -61,6 +80,7 @@ describe("DocIndexer", () => {
     });
 
     it("skips already indexed pages with same hash", async () => {
+      savePageIndex("nextjs", "15.1.0", [{ page_uid: "intro" }]);
       cache.savePage("nextjs", "15.1.0", "intro", "# Intro\n\nContent");
       await indexer.indexLibraryVersion("nextjs", "15.1.0");
 
@@ -75,11 +95,15 @@ describe("DocIndexer", () => {
     });
 
     it("deactivates documents removed from the local cache on reindex", async () => {
+      savePageIndex("nextjs", "15.1.0", [
+        { page_uid: "getting-started" },
+        { page_uid: "routing" },
+      ]);
       cache.savePage("nextjs", "15.1.0", "getting-started", "# Getting Started\n\nLearn the basics.");
       cache.savePage("nextjs", "15.1.0", "routing", "# Routing\n\nFile-based routing.");
       await indexer.indexLibraryVersion("nextjs", "15.1.0");
 
-      rmSync(join(cache.pagesDir("nextjs", "15.1.0"), "routing.md"));
+      rmSync(join(cache.pagesDir("nextjs", "15.1.0"), "fc6672ade6fd208a2c9659f88884ecf3a5bf7b8841194261506ad9cc4570e286.md"));
       const reindexed = await indexer.indexLibraryVersion("nextjs", "15.1.0");
 
       expect(reindexed).toBe(0);
@@ -135,6 +159,11 @@ describe("DocIndexer", () => {
 
   describe("searchFTS", () => {
     beforeEach(async () => {
+      savePageIndex("nextjs", "15.1.0", [
+        { page_uid: "hooks" },
+        { page_uid: "routing" },
+      ]);
+      savePageIndex("rails", "8.0.0", [{ page_uid: "controllers" }]);
       cache.savePage("nextjs", "15.1.0", "hooks", "# React Hooks\n\nUse useState and useEffect for state management in Next.js.");
       cache.savePage("nextjs", "15.1.0", "routing", "# Routing\n\nFile-based routing with dynamic segments.");
       cache.savePage("rails", "8.0.0", "controllers", "# Controllers\n\nAction controllers handle HTTP requests in Rails.");

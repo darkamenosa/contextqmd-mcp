@@ -90,6 +90,10 @@ describe("LocalCache", () => {
     });
 
     it("lists page UIDs", () => {
+      cache.savePageIndex("nextjs", "15.1.0", [
+        { page_uid: "intro", path: "intro.md", title: "Intro", url: "https://example.test/intro", checksum: "sha256:intro", bytes: 10, headings: ["Intro"], updated_at: "2026-03-12T00:00:00Z" },
+        { page_uid: "api-ref", path: "api-ref.md", title: "API Ref", url: "https://example.test/api-ref", checksum: "sha256:api-ref", bytes: 10, headings: ["API Ref"], updated_at: "2026-03-12T00:00:00Z" },
+      ]);
       cache.savePage("nextjs", "15.1.0", "intro", "# Intro");
       cache.savePage("nextjs", "15.1.0", "api-ref", "# API Ref");
       const uids = cache.listPageUids("nextjs", "15.1.0");

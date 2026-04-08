@@ -76,9 +76,10 @@ describe("Install → Search (bundle-first local flow)", () => {
   });
 
   it("installs from a bundle and searches page-level local content", async () => {
+    const routingBundlePath = createHash("sha256").update("routing").digest("hex") + ".md";
     const pageIndex: PageRecord[] = [{
       page_uid: "routing",
-      bundle_path: "4d4df4c7f6f0fd0f4b98011995dd60d6fceaf7aa11ef3197bf9d8f53d11d0f04.md",
+      bundle_path: routingBundlePath,
       path: "guide/routing.md",
       title: "Routing",
       url: "https://example.com/guide/routing",
@@ -126,8 +127,7 @@ describe("Install → Search (bundle-first local flow)", () => {
       manifest,
       pageIndex,
       pages: {
-        "4d4df4c7f6f0fd0f4b98011995dd60d6fceaf7aa11ef3197bf9d8f53d11d0f04.md":
-          "# Routing\n\nBundle-first installs keep search local.",
+        [routingBundlePath]: "# Routing\n\nBundle-first installs keep search local.",
       },
     });
     manifest.profiles.full!.bundle!.sha256 = createHash("sha256").update(bundleBytes).digest("hex");

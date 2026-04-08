@@ -361,6 +361,10 @@ export class DocIndexer {
       );
     }
 
+    if (!options.library) {
+      return this.searchFTS(query, options);
+    }
+
     const requestedMode = options.mode ?? "auto";
     const effectiveMode = requestedMode === "auto" ? classifyQuery(query) : requestedMode;
 

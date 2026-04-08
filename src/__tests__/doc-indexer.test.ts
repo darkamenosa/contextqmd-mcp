@@ -15,12 +15,14 @@ function createSdkStubIndexer(
 ): DocIndexer {
   const store = {
     close: vi.fn(async () => undefined),
-    internal: {} as never,
     searchFTS: vi.fn(() => []),
     searchVector: vi.fn(async () => []),
     search: vi.fn(async () => []),
     ...storeOverrides,
   };
+  store.internal = {
+    searchFTS: store.searchFTS,
+  } as never;
 
   const stubIndexer = Object.create(DocIndexer.prototype) as DocIndexer;
   const state = stubIndexer as unknown as {

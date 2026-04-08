@@ -320,21 +320,27 @@ describe("DocIndexer", () => {
       expect(results[0].searchMode).toBe("fts");
     });
 
-    it("falls back to fts when vector mode returns empty (no embeddings)", async () => {
-      // No embeddings indexed, so vector should fall back to fts
+    it("does not fall back to fts for explicit vector mode", async () => {
+      const searchVectorSpy = vi.spyOn(indexer, "searchVector").mockResolvedValueOnce([]);
+      const searchFTSSpy = vi.spyOn(indexer, "searchFTS");
+
       const results = await indexer.search("routing", { mode: "vector" });
-      expect(results.length).toBeGreaterThan(0);
-      expect(results[0].searchMode).toBe("fts");
+
+      expect(searchVectorSpy).toHaveBeenCalledTimes(1);
+      expect(searchFTSSpy).not.toHaveBeenCalled();
+      expect(results).toEqual([]);
     });
 
-    it("hybrid mode falls back to fts when LLM is unavailable or slow", async () => {
-      // hybridQuery may time out loading the LLM model in test environments.
-      // The DocIndexer has a 10s timeout and falls back to FTS.
+    it("does not fall back to fts for explicit hybrid mode", async () => {
+      const searchHybridSpy = vi.spyOn(indexer, "searchHybrid").mockResolvedValueOnce([]);
+      const searchFTSSpy = vi.spyOn(indexer, "searchFTS");
+
       const results = await indexer.search("routing", { mode: "hybrid" });
-      expect(results.length).toBeGreaterThan(0);
-      // Either hybrid succeeded (BM25 probe) or fell back to fts
-      expect(["hybrid", "fts"]).toContain(results[0].searchMode);
-    }, 20000);
+
+      expect(searchHybridSpy).toHaveBeenCalledTimes(1);
+      expect(searchFTSSpy).not.toHaveBeenCalled();
+      expect(results).toEqual([]);
+    });
 
     it("maps successful QMD vector results through the SDK boundary", async () => {
       const body = [

@@ -1077,8 +1077,35 @@ describe("Tool logic", () => {
           code: "EMBEDDINGS_NOT_READY",
           library: "nextjs",
           version: "15.1.0",
+          suggested_tool: "embed_docs",
           installed_versions: [
             {
+              library: "nextjs",
+              version: "15.1.0",
+              embedding_status: "pending",
+            },
+          ],
+        },
+      });
+    });
+
+    it("returns EMBEDDINGS_NOT_READY for explicit cross-library hybrid search when any install is missing embeddings", async () => {
+      const result = await handleSearchDocs(deps, {
+        query: "routing model",
+        max_results: 5,
+        mode: "hybrid",
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: "EMBEDDINGS_NOT_READY",
+          requested_mode: "hybrid",
+          suggested_tool: "embed_docs",
+          available_mode: "fts",
+          installed_versions: [
+            {
+              library: "nextjs",
               version: "15.1.0",
               embedding_status: "pending",
             },
@@ -1160,11 +1187,9 @@ describe("Tool logic", () => {
       expect(results[0].searchMode).toBe("fts");
     });
 
-    it("vector mode falls back to fts when no embeddings", async () => {
+    it("vector mode does not fall back to fts when no embeddings", async () => {
       const results = await indexer.search("routing model", { mode: "vector" });
-      expect(results.length).toBeGreaterThan(0);
-      // Should have fallen back to fts
-      expect(results[0].searchMode).toBe("fts");
+      expect(results).toEqual([]);
     });
 
     it("search dispatches correctly for all mode values", async () => {
@@ -1479,6 +1504,33 @@ describe("Tool logic", () => {
       expect(search.structuredContent).toMatchObject({
         error: { code: "NOT_INSTALLED" },
       });
+    });
+
+    it("resolves latest to the highest installed version", async () => {
+      cache.addInstalled({
+        slug: "widgets",
+        version: "1.2.3",
+        profile: "full",
+        installed_at: "2026-03-12T00:00:00Z",
+        manifest_checksum: "sha256:manifest",
+        page_count: 1,
+      });
+      cache.addInstalled({
+        slug: "widgets",
+        version: "1.4.0",
+        profile: "full",
+        installed_at: "2026-03-12T00:00:00Z",
+        manifest_checksum: "sha256:manifest",
+        page_count: 1,
+      });
+
+      const result = await handleRemoveDocs(deps, { library: "widgets", version: "latest" });
+      expect(result.structuredContent).toMatchObject({
+        library: "widgets",
+        removed_versions: ["1.4.0"],
+      });
+      expect(cache.findInstalled("widgets", "1.4.0")).toBeUndefined();
+      expect(cache.findInstalled("widgets", "1.2.3")).toBeDefined();
     });
   });
 

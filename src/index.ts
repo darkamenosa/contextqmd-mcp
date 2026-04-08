@@ -184,6 +184,10 @@ function isEmbeddingReady(installed: InstalledLibrary): boolean {
   return embeddingStatus(installed) === "ready";
 }
 
+function isExplicitSemanticMode(mode?: SearchMode): mode is "vector" | "hybrid" {
+  return mode === "vector" || mode === "hybrid";
+}
+
 function currentPageCount(cache: LocalCache, installed: InstalledLibrary): number {
   return cache.countPages(installed.slug, installed.version) || installed.page_count;
 }
@@ -283,6 +287,7 @@ function searchStatusDetails(
   installed: InstalledLibrary[],
 ): Array<Record<string, unknown>> {
   return installed.map(lib => ({
+    library: lib.slug,
     version: lib.version,
     search_status: searchStatus(lib),
     page_count: lib.page_count,
@@ -293,12 +298,36 @@ function searchStatusDetails(
 
 function embeddingStatusDetails(installed: InstalledLibrary[]): Array<Record<string, unknown>> {
   return installed.map(lib => ({
+    library: lib.slug,
     version: lib.version,
     embedding_status: embeddingStatus(lib),
     page_count: lib.page_count,
     embedded_page_count: lib.embedded_page_count ?? 0,
     ...(lib.embedding_error ? { embedding_error: lib.embedding_error } : {}),
   }));
+}
+
+function embeddingsNotReadyResult(
+  mode: "vector" | "hybrid",
+  installed: InstalledLibrary[],
+): ToolResult {
+  const targetLabel = installed.length === 1
+    ? `${installed[0].slug}@${installed[0].version}`
+    : "one or more installed documentation packages";
+
+  return errorResult(
+    mode === "hybrid"
+      ? `${targetLabel} cannot use hybrid search yet because embeddings are not ready. Only text search is available right now. Run embed_docs first or use mode=\"fts\".`
+      : `${targetLabel} cannot use vector search yet because embeddings are not ready. Run embed_docs first.`,
+    "EMBEDDINGS_NOT_READY",
+    {
+      ...(installed.length === 1 ? { library: installed[0].slug, version: installed[0].version } : {}),
+      requested_mode: mode,
+      installed_versions: embeddingStatusDetails(installed),
+      suggested_tool: "embed_docs",
+      ...(mode === "hybrid" ? { available_mode: "fts" } : {}),
+    },
+  );
 }
 
 function isSupportedBundle(bundle: ManifestBundle): boolean {
@@ -963,6 +992,7 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
   const installed = cache.listInstalled();
   const library = input.library ? (normalizeLibrarySlug(input.library) ?? undefined) : undefined;
   let resolvedVersion = input.version;
+  const semanticMode = isExplicitSemanticMode(input.mode) ? input.mode : undefined;
 
   if (input.library && !library) {
       return errorResult(
@@ -1004,22 +1034,32 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
       );
     }
 
-    if (input.mode === "vector" || input.mode === "hybrid") {
+    if (semanticMode) {
       const embeddedTarget = await refreshEmbeddingState(deps, targetInstall);
       if (!isEmbeddingReady(embeddedTarget)) {
-        return errorResult(
-          `${library}@${embeddedTarget.version} is installed, but embeddings are not ready yet. Run embed_docs first.`,
-          "EMBEDDINGS_NOT_READY",
-          {
-            library,
-            version: embeddedTarget.version,
-            installed_versions: embeddingStatusDetails([embeddedTarget]),
-          },
-        );
+        return embeddingsNotReadyResult(semanticMode, [embeddedTarget]);
       }
     }
   } else if (installed.length === 0) {
     return structuredTextResult("No documentation packages installed. Use install_docs first.", { results: [] });
+  } else if (semanticMode) {
+    const notSearchReady = installed.filter(lib => !isSearchReady(lib));
+    if (notSearchReady.length > 0) {
+      return errorResult(
+        "Some installed documentation packages are not ready for semantic search because their local search index is not ready yet. Rerun install_docs first.",
+        "SEARCH_INDEX_NOT_READY",
+        {
+          requested_mode: semanticMode,
+          installed_versions: searchStatusDetails(notSearchReady),
+        },
+      );
+    }
+
+    const refreshed = await refreshEmbeddingStates(deps, installed);
+    const missingEmbeddings = refreshed.filter(lib => !isEmbeddingReady(lib));
+    if (missingEmbeddings.length > 0) {
+      return embeddingsNotReadyResult(semanticMode, missingEmbeddings);
+    }
   } else if (!installed.some(isSearchReady)) {
     return structuredTextResult(
       "Documentation packages are installed, but none of their local search indexes are ready yet.",
@@ -1394,12 +1434,15 @@ export async function handleRemoveDocs(
     return errorResult("Error: library must be a canonical slug", "INVALID_LIBRARY");
   }
 
-  const targets = deps.cache.listInstalled().filter(lib => {
-    if (lib.slug !== library) {
-      return false;
-    }
-    return !input.version || lib.version === input.version;
-  });
+  const matching = deps.cache.listInstalled().filter(lib => lib.slug === library);
+  const targets = !input.version
+    ? matching
+    : input.version === "latest"
+      ? (() => {
+          const target = targetInstalledVersion(deps.cache, library, input.version);
+          return target ? [target] : [];
+        })()
+      : matching.filter(lib => lib.version === input.version);
 
   if (targets.length === 0) {
     return errorResult(
@@ -1469,6 +1512,10 @@ async function handleAddLocalDocs(
       manifest_checksum: staged.manifestChecksum,
       page_count: staged.pageCount,
       index_schema_version: DOC_INDEX_SCHEMA_VERSION,
+      search_status: "ready",
+      indexed_page_count: indexedCount,
+      search_indexed_at: new Date().toISOString(),
+      search_error: null,
       source_kind: "local",
       source_paths: staged.sourcePaths,
       display_name: staged.displayName,

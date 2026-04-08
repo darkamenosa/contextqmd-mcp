@@ -409,22 +409,22 @@ export class DocIndexer {
       );
     }
 
-    if (!options.library) {
-      return this.searchFTS(query, options);
-    }
-
     const requestedMode = options.mode ?? "auto";
     const effectiveMode = requestedMode === "auto" ? classifyQuery(query) : requestedMode;
 
+    if (!options.library && requestedMode === "auto") {
+      return this.searchFTS(query, options);
+    }
+
     if (effectiveMode === "vector") {
       const results = await this.searchVector(query, options);
-      if (results.length > 0) return results;
+      if (results.length > 0 || requestedMode !== "auto") return results;
       return (await this.searchFTS(query, options)).map(r => ({ ...r, searchMode: "fts" as SearchMode }));
     }
 
     if (effectiveMode === "hybrid") {
       const results = await this.searchHybrid(query, options);
-      if (results.length > 0) return results;
+      if (results.length > 0 || requestedMode !== "auto") return results;
       return (await this.searchFTS(query, options)).map(r => ({ ...r, searchMode: "fts" as SearchMode }));
     }
 

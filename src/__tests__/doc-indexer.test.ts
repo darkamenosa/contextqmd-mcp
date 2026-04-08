@@ -456,9 +456,13 @@ describe("DocIndexer", () => {
       });
 
       expect(search).toHaveBeenCalledWith({
-        query,
+        queries: [
+          { type: "lex", query },
+          { type: "vec", query },
+        ],
         collection: "react__19.2.0",
         limit: 4,
+        rerank: false,
       });
       expect(results).toHaveLength(1);
       expect(results[0]).toMatchObject({

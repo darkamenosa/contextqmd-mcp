@@ -464,7 +464,7 @@ export class DocIndexer {
       );
       return this.mapAnyResults(results, query, options, "vector").slice(0, limit);
     } catch (error) {
-      console.warn(`[contextqmd] vector search failed, falling back to FTS: ${(error as Error).message}`);
+      console.warn(`[contextqmd] vector search failed: ${(error as Error).message}`);
       return [];
     }
   }
@@ -481,21 +481,25 @@ export class DocIndexer {
     try {
       const results = await withTimeout(
         store.search({
-          query,
+          queries: [
+            { type: "lex", query },
+            { type: "vec", query },
+          ],
           ...(collections.length === 1
             ? { collection: collections[0] }
             : collections.length > 1
               ? { collections }
               : {}),
           limit,
+          rerank: false,
         }),
-        60_000,
+        30_000,
       );
       return this.mapAnyResults<HybridQueryResult>(results, query, options, "hybrid",
         (r) => this.extractSnippetInfo(r.body ?? "", query, r.bestChunkPos),
       ).slice(0, limit);
     } catch (error) {
-      console.warn(`[contextqmd] hybrid search failed, falling back to FTS: ${(error as Error).message}`);
+      console.warn(`[contextqmd] hybrid search failed: ${(error as Error).message}`);
       return [];
     }
   }

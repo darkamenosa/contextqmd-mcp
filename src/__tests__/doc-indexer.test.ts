@@ -342,6 +342,25 @@ describe("DocIndexer", () => {
       expect(results).toEqual([]);
     });
 
+    it("uses structured hybrid search without reranking", async () => {
+      const stubIndexer = createSdkStubIndexer(cache, {
+        search: vi.fn(async () => []),
+      });
+
+      await stubIndexer.searchHybrid("routing patterns", { library: "nextjs", version: "15.1.0", maxResults: 5 });
+
+      const store = await (stubIndexer as unknown as { storePromise: Promise<{ search: ReturnType<typeof vi.fn> }> }).storePromise;
+      expect(store.search).toHaveBeenCalledWith({
+        queries: [
+          { type: "lex", query: "routing patterns" },
+          { type: "vec", query: "routing patterns" },
+        ],
+        collection: "nextjs__15.1.0",
+        limit: 5,
+        rerank: false,
+      });
+    });
+
     it("maps successful QMD vector results through the SDK boundary", async () => {
       const body = [
         "# useRef",

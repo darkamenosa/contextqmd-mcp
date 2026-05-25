@@ -79,6 +79,26 @@ describe("LocalCache", () => {
       expect(cache.readPage("devexpress", "latest", longPageUid)).toBe("# Long page");
     });
 
+    it("reads bundle-installed pages from custom bundle_path filenames", () => {
+      const pageIndex: PageRecord[] = [{
+        page_uid: "docs/guide/routing",
+        bundle_path: "custom-page-name.md",
+        path: "guide/routing.md",
+        title: "Routing",
+        url: "https://example.com/guide/routing",
+        checksum: "sha256:routing",
+        bytes: 64,
+        headings: ["Routing"],
+        updated_at: "2026-04-08T00:00:00Z",
+      }];
+
+      cache.savePageIndex("nextjs", "15.1.0", pageIndex);
+      mkdirSync(cache.pagesDir("nextjs", "15.1.0"), { recursive: true });
+      writeFileSync(join(cache.pagesDir("nextjs", "15.1.0"), "custom-page-name.md"), "# Routing");
+
+      expect(cache.readPage("nextjs", "15.1.0", "docs/guide/routing")).toBe("# Routing");
+    });
+
     it("returns null for missing page", () => {
       expect(cache.readPage("nextjs", "15.1.0", "nonexistent")).toBeNull();
     });

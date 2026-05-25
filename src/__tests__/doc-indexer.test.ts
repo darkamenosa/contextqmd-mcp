@@ -124,6 +124,70 @@ describe("DocIndexer", () => {
     });
   });
 
+  describe("embedding readiness stats", () => {
+    beforeEach(async () => {
+      savePageIndex("nextjs", "15.1.0", [{ page_uid: "intro" }]);
+      cache.savePage("nextjs", "15.1.0", "intro", "# Intro\n\nEmbeddable content.");
+      await indexer.indexLibraryVersion("nextjs", "15.1.0");
+    });
+
+    it("counts old QMD vector rows as ready", async () => {
+      const store = await indexer.getStore();
+      const doc = store.findActiveDocument("nextjs__15.1.0", "intro.md");
+      if (!doc) throw new Error("expected indexed doc");
+
+      store.db.exec(`DROP TABLE content_vectors`);
+      store.db.exec(`
+        CREATE TABLE content_vectors (
+          hash TEXT NOT NULL,
+          seq INTEGER NOT NULL DEFAULT 0,
+          pos INTEGER NOT NULL DEFAULT 0,
+          model TEXT NOT NULL,
+          embedded_at TEXT NOT NULL,
+          PRIMARY KEY (hash, seq)
+        )
+      `);
+      store.db.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, ?, ?)`)
+        .run(doc.hash, "legacy-model", new Date().toISOString());
+
+      await expect(indexer.getCollectionEmbeddingStats("nextjs", "15.1.0")).resolves.toMatchObject({
+        totalDocuments: 1,
+        embeddedDocuments: 1,
+        documentsMissingEmbeddings: 0,
+      });
+    });
+
+    it("does not count empty QMD 2.5 embedding fingerprints as ready", async () => {
+      const store = await indexer.getStore();
+      const doc = store.findActiveDocument("nextjs__15.1.0", "intro.md");
+      if (!doc) throw new Error("expected indexed doc");
+
+      store.db.prepare(`
+        INSERT OR REPLACE INTO content_vectors
+          (hash, seq, pos, model, embed_fingerprint, total_chunks, embedded_at)
+        VALUES (?, 0, 0, ?, '', 1, ?)
+      `).run(doc.hash, "model", new Date().toISOString());
+
+      await expect(indexer.getCollectionEmbeddingStats("nextjs", "15.1.0")).resolves.toMatchObject({
+        totalDocuments: 1,
+        embeddedDocuments: 0,
+        documentsMissingEmbeddings: 1,
+      });
+
+      store.db.prepare(`
+        UPDATE content_vectors
+        SET embed_fingerprint = 'abc123'
+        WHERE hash = ?
+      `).run(doc.hash);
+
+      await expect(indexer.getCollectionEmbeddingStats("nextjs", "15.1.0")).resolves.toMatchObject({
+        totalDocuments: 1,
+        embeddedDocuments: 1,
+        documentsMissingEmbeddings: 0,
+      });
+    });
+  });
+
   describe("canonical doc_path indexing", () => {
     it("indexes using page-index doc paths while preserving page_uid", async () => {
       cache.savePageIndex("react", "19.2.0", [{

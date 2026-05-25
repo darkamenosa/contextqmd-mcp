@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import type { PageRecord } from "./types.js";
 
 const GENERIC_SOURCE_NAMES = new Set([
@@ -107,6 +107,24 @@ function hashedPageFilename(pageUid: string): string {
 
 function legacyPageFilename(pageUid: string): string {
   return `${normalizePageUid(pageUid)}.md`;
+}
+
+function normalizeBundlePath(bundlePath: string | undefined): string | null {
+  if (!bundlePath) return null;
+
+  const normalized = posix.normalize(bundlePath.replace(/\\/g, "/"));
+  if (
+    !normalized ||
+    normalized === ".." ||
+    normalized.startsWith("../") ||
+    normalized.includes("/../") ||
+    normalized.startsWith("/") ||
+    !normalized.endsWith(".md")
+  ) {
+    return null;
+  }
+
+  return normalized;
 }
 
 export class LocalCache {
@@ -329,6 +347,15 @@ export class LocalCache {
     const hashedPath = join(pagesDir, hashedPageFilename(pageUid));
     if (!options.existing || existsSync(hashedPath)) {
       return hashedPath;
+    }
+
+    const bundlePath = this.loadCachedPageIndex(slug, version).byUid.get(normalizePageUid(pageUid))?.bundle_path;
+    const storedBundlePath = normalizeBundlePath(bundlePath);
+    if (storedBundlePath) {
+      const bundleFilePath = join(pagesDir, storedBundlePath);
+      if (existsSync(bundleFilePath)) {
+        return bundleFilePath;
+      }
     }
 
     return join(pagesDir, legacyPageFilename(pageUid));

@@ -76,7 +76,9 @@ Or if installed globally:
 | `search_docs` | Search installed documentation locally. Returns page-level results with snippets, line anchors, and scores. Supports auto/fts/vector/hybrid modes. |
 | `get_doc` | Read a bounded slice from a locally installed page by `doc_path` or `page_uid`. Supports sequential reads (`from_line`/`max_lines`) and context windows (`around_line`/`before`/`after`). |
 | `list_installed_docs` | List all locally installed documentation packages with metadata. |
+| `embed_docs` | Generate QMD vector embeddings for all installed docs or a specific `library`/`version`. Required before explicit vector or hybrid searches. |
 | `remove_docs` | Remove an installed documentation version or all versions for a library. Cleans up both cache and search index. |
+| `add_local_docs` | Index local markdown files or directories as a searchable local documentation package. |
 
 ## Search Modes
 
@@ -84,8 +86,8 @@ Or if installed globally:
 
 - **auto** (default) — Smart routing based on query classification: short keyword queries use FTS, conceptual/how-to questions use vector, complex multi-aspect queries use hybrid.
 - **fts** — BM25 full-text search (fast, keyword-based). Best for API names, function lookups, and code patterns.
-- **vector** — Semantic vector search. Best for conceptual questions. Falls back to FTS on timeout.
-- **hybrid** — Combined BM25 + vector with LLM reranking (best quality, slower). Falls back to FTS on timeout.
+- **vector** — Semantic vector search. Best for conceptual questions. Requires embeddings from `embed_docs`.
+- **hybrid** — Combined BM25 + vector search without reranking for predictable MCP latency. Requires embeddings from `embed_docs`.
 
 Cross-library searches always use FTS regardless of mode.
 
@@ -118,6 +120,8 @@ Each result includes: `doc_path`, `page_uid`, `title`, `content_md`, `score`, `s
 
 Older installed libraries may still have legacy `page_uid.md` paths in the local QMD index. The server lazily rebuilds those indexes on first search. If the rebuild is interrupted, rerun `update_docs` or reinstall the affected library version.
 
+QMD 2.5 tracks embedding fingerprints so stale vectors are not treated as ready after embedding or chunking semantics change. If vector or hybrid search reports `EMBEDDINGS_NOT_READY`, run `embed_docs`, optionally scoped as `embed_docs({ "library": "react", "version": "19.2.0" })`.
+
 ## Configuration
 
 Config file location: `~/.config/contextqmd/config.json`
@@ -138,7 +142,7 @@ Environment variables:
 
 ```
 src/
-  index.ts              # CLI entry point, MCP server, 7 tool handlers
+  index.ts              # CLI entry point, MCP server, 9 tool handlers
   lib/
     types.ts            # TypeScript interfaces for the API contract
     config.ts           # Config loader (~/.config/contextqmd/config.json)

@@ -17,6 +17,7 @@ import {
   createStore,
   extractSnippet,
   type EmbedProgress,
+  type EmbedResult,
   type HybridQueryResult,
   type InternalStore,
   type QMDStore,
@@ -34,6 +35,11 @@ export interface CollectionEmbeddingStats {
   embeddedDocuments: number;
   documentsMissingEmbeddings: number;
   hasVectorIndex: boolean;
+}
+
+export interface EmbedDocsOptions {
+  collection?: string;
+  onProgress?: (info: EmbedProgress) => void;
 }
 
 /** Search mode for docs queries */
@@ -327,9 +333,12 @@ export class DocIndexer {
   }
 
   /** Generate vector embeddings for documents that need them */
-  async embed(onProgress?: (info: EmbedProgress) => void): Promise<{ docsProcessed: number; chunksEmbedded: number; errors: number }> {
+  async embed(options: EmbedDocsOptions = {}): Promise<Pick<EmbedResult, "docsProcessed" | "chunksEmbedded" | "errors">> {
     const store = await this.storePromise;
-    const result = await store.embed({ onProgress });
+    const result = await store.embed({
+      ...(options.collection ? { collection: options.collection } : {}),
+      ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+    });
     return {
       docsProcessed: result.docsProcessed,
       chunksEmbedded: result.chunksEmbedded,
@@ -341,25 +350,61 @@ export class DocIndexer {
     const db = new DatabaseSync(this.dbPath, { readOnly: true });
     try {
       const collectionName = DocIndexer.collectionName(slug, version);
-      const counts = db.prepare(`
-        SELECT
-          COUNT(DISTINCT d.hash) as total_documents,
-          COUNT(DISTINCT CASE WHEN v.hash IS NOT NULL THEN d.hash END) as embedded_documents,
-          COUNT(DISTINCT CASE WHEN v.hash IS NULL THEN d.hash END) as missing_documents
-        FROM documents d
-        LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0
-        WHERE d.active = 1 AND d.collection = ?
-      `).get(collectionName) as {
-        total_documents: number;
-        embedded_documents: number;
-        missing_documents: number;
-      };
+      const totalDocuments = (
+        db.prepare(`
+          SELECT COUNT(DISTINCT hash) as total_documents
+          FROM documents
+          WHERE active = 1 AND collection = ?
+        `).get(collectionName) as { total_documents: number }
+      ).total_documents ?? 0;
+      const hasContentVectors = Boolean(
+        db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'content_vectors'`).get(),
+      );
       const hasVectorIndex = Boolean(
         db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vectors_vec'`).get(),
       );
 
+      if (!hasContentVectors || totalDocuments === 0) {
+        return {
+          totalDocuments,
+          embeddedDocuments: 0,
+          documentsMissingEmbeddings: totalDocuments,
+          hasVectorIndex,
+        };
+      }
+
+      const vectorColumns = db.prepare(`PRAGMA table_info(content_vectors)`).all() as Array<{ name: string }>;
+      const vectorColumnNames = new Set(vectorColumns.map(column => column.name));
+      const supportsFingerprints = vectorColumnNames.has("embed_fingerprint");
+      const supportsTotalChunks = vectorColumnNames.has("total_chunks");
+      const completeVectorSubquery = supportsFingerprints
+        ? `
+          SELECT hash
+          FROM content_vectors
+          WHERE embed_fingerprint IS NOT NULL AND embed_fingerprint <> ''
+          GROUP BY hash, embed_fingerprint
+          HAVING COUNT(*) >= ${supportsTotalChunks ? "MAX(total_chunks)" : "1"}
+        `
+        : `
+          SELECT hash
+          FROM content_vectors
+          WHERE seq = 0
+          GROUP BY hash
+        `;
+      const counts = db.prepare(`
+        SELECT
+          COUNT(DISTINCT CASE WHEN v.hash IS NOT NULL THEN d.hash END) as embedded_documents,
+          COUNT(DISTINCT CASE WHEN v.hash IS NULL THEN d.hash END) as missing_documents
+        FROM documents d
+        LEFT JOIN (${completeVectorSubquery}) v ON d.hash = v.hash
+        WHERE d.active = 1 AND d.collection = ?
+      `).get(collectionName) as {
+        embedded_documents: number;
+        missing_documents: number;
+      };
+
       return {
-        totalDocuments: counts.total_documents ?? 0,
+        totalDocuments,
         embeddedDocuments: counts.embedded_documents ?? 0,
         documentsMissingEmbeddings: counts.missing_documents ?? 0,
         hasVectorIndex,

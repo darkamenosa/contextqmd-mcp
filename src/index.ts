@@ -84,6 +84,11 @@ type InstallDocsInput = {
   version?: string;
 };
 
+type EmbedDocsInput = {
+  library?: string;
+  version?: string;
+};
+
 type GetDocInput = {
   library: string;
   version?: string;
@@ -365,11 +370,12 @@ function bundleArchiveFilename(
 }
 
 type BundleArchiveEntry = {
+  kind: string;
   path: string;
 };
 
 function listBundleEntries(archivePath: string): BundleArchiveEntry[] {
-  const result = spawnSync("tar", ["-tzf", archivePath], {
+  const result = spawnSync("tar", ["-tvzf", archivePath], {
     encoding: "utf8",
     maxBuffer: BUNDLE_LIST_MAX_BUFFER_BYTES,
   });
@@ -384,7 +390,13 @@ function listBundleEntries(archivePath: string): BundleArchiveEntry[] {
     .split("\n")
     .map(line => line.trim())
     .filter(Boolean)
-    .map(path => ({ path: path.replace(/^\.\//, "") }))
+    .map(line => {
+      const kind = line[0] ?? "";
+      const parts = line.split(/\s+/);
+      const rawPath = parts.slice(8).join(" ");
+      const path = (kind === "l" ? rawPath.split(" -> ")[0] : rawPath).replace(/^\.\//, "");
+      return { kind, path };
+    })
     .filter(entry => entry.path.length > 0);
 }
 
@@ -398,6 +410,10 @@ function ensureSafeBundleEntries(entries: BundleArchiveEntry[]): void {
       normalized.startsWith("/")
     ) {
       throw new Error(`Unsafe bundle entry: ${entry.path}`);
+    }
+
+    if (entry.kind !== "-" && entry.kind !== "d") {
+      throw new Error(`Unsupported bundle entry type for ${entry.path}`);
     }
   }
 }
@@ -1113,7 +1129,7 @@ export async function handleSearchDocs(deps: ServerDeps, input: SearchDocsInput)
   });
 }
 
-export async function handleEmbedDocs(deps: ServerDeps): Promise<ToolResult> {
+export async function handleEmbedDocs(deps: ServerDeps, input: EmbedDocsInput = {}): Promise<ToolResult> {
   const installed = deps.cache.listInstalled();
   if (installed.length === 0) {
     return structuredTextResult("No documentation packages installed. Use install_docs first.", {
@@ -1124,7 +1140,47 @@ export async function handleEmbedDocs(deps: ServerDeps): Promise<ToolResult> {
     });
   }
 
-  const notSearchReady = installed.filter(lib => !isSearchReady(lib));
+  const library = input.library ? normalizeLibrarySlug(input.library) : undefined;
+  if (input.library && !library) {
+    return errorResult(
+      "library must be a canonical slug (for example 'nextjs').",
+      "INVALID_LIBRARY",
+    );
+  }
+  if (input.version && !library) {
+    return errorResult(
+      "version can only be used with a library filter.",
+      "INVALID_VERSION",
+    );
+  }
+
+  const targets = library
+    ? installed.filter(lib => lib.slug === library && (!input.version || input.version === "latest" || lib.version === input.version))
+    : installed;
+
+  if (targets.length === 0) {
+    return errorResult(
+      input.version
+        ? `${input.library}@${input.version} is not installed.`
+        : `${input.library} is not installed.`,
+      "NOT_INSTALLED",
+      {
+        ...(library ? { library } : {}),
+        ...(input.version ? { version: input.version } : {}),
+        installed_versions: library
+          ? installed.filter(lib => lib.slug === library).map(lib => lib.version).sort()
+          : installed.map(lib => `${lib.slug}@${lib.version}`).sort(),
+      },
+    );
+  }
+
+  const resolvedTargets = library && input.version === "latest"
+    ? (() => {
+        const target = targetInstalledVersion(deps.cache, library, input.version);
+        return target ? [target] : [];
+      })()
+    : targets;
+  const notSearchReady = resolvedTargets.filter(lib => !isSearchReady(lib));
   if (notSearchReady.length > 0) {
     return errorResult(
       "Some installed documentation packages are not ready for embeddings because their local search index is not ready yet. Rerun install_docs first.",
@@ -1133,7 +1189,7 @@ export async function handleEmbedDocs(deps: ServerDeps): Promise<ToolResult> {
     );
   }
 
-  for (const lib of installed) {
+  for (const lib of resolvedTargets) {
     deps.cache.addInstalled({
       ...lib,
       embedding_status: "indexing",
@@ -1142,19 +1198,31 @@ export async function handleEmbedDocs(deps: ServerDeps): Promise<ToolResult> {
   }
 
   try {
-    const result = await deps.indexer.embed();
-    const refreshed = await refreshEmbeddingStates(deps, deps.cache.listInstalled(), {
-      failedIfPending: result.errors > 0,
-    });
+    let docsProcessed = 0;
+    let chunksEmbedded = 0;
+    let errors = 0;
+    const refreshed: InstalledLibrary[] = [];
+
+    for (const lib of resolvedTargets) {
+      const result = await deps.indexer.embed({
+        collection: DocIndexer.collectionName(lib.slug, lib.version),
+      });
+      docsProcessed += result.docsProcessed;
+      chunksEmbedded += result.chunksEmbedded;
+      errors += result.errors;
+      refreshed.push(await refreshEmbeddingState(deps, lib, {
+        failedIfPending: result.errors > 0,
+      }));
+    }
 
     return structuredTextResult(
-      result.errors > 0
-        ? `Embedding completed with errors.\n  Docs processed: ${result.docsProcessed}\n  Chunks embedded: ${result.chunksEmbedded}\n  Errors: ${result.errors}`
-        : `Embedded ${result.chunksEmbedded} chunks from ${result.docsProcessed} documents.`,
+      errors > 0
+        ? `Embedding completed with errors.\n  Docs processed: ${docsProcessed}\n  Chunks embedded: ${chunksEmbedded}\n  Errors: ${errors}`
+        : `Embedded ${chunksEmbedded} chunks from ${docsProcessed} documents.`,
       {
-        docs_processed: result.docsProcessed,
-        chunks_embedded: result.chunksEmbedded,
-        errors: result.errors,
+        docs_processed: docsProcessed,
+        chunks_embedded: chunksEmbedded,
+        errors,
         results: refreshed.map(lib => ({
           library: lib.slug,
           version: lib.version,
@@ -1686,9 +1754,12 @@ function createServer(deps: ServerDeps): McpServer {
       title: "Embed Docs",
       description:
         "Generate vector embeddings for installed documentation packages. Run this before explicit vector or hybrid search modes.",
-      inputSchema: {},
+      inputSchema: {
+        library: z.string().optional().describe("Optional library slug to embed"),
+        version: z.string().optional().describe("Optional installed version to embed; use with library, or 'latest' for latest installed"),
+      },
     },
-    async () => handleEmbedDocs(deps),
+    async (input) => handleEmbedDocs(deps, input),
   );
 
   // ── Tool 8: remove_docs ───────────────────────────────────────────

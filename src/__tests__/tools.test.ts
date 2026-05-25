@@ -61,6 +61,38 @@ function createBundleArchive({
   }
 }
 
+function createBundleArchiveWithPageSymlink({
+  manifest,
+  pageIndex,
+  symlinkPath,
+  symlinkTarget,
+}: {
+  manifest: Manifest;
+  pageIndex: PageRecord[];
+  symlinkPath: string;
+  symlinkTarget: string;
+}): Buffer {
+  const rootDir = mkdtempSync(join(tmpdir(), "contextqmd-bundle-src-"));
+  const archivePath = join(tmpdir(), `contextqmd-bundle-${Date.now()}-${Math.random().toString(16).slice(2)}.tar.gz`);
+
+  try {
+    mkdirSync(join(rootDir, "pages"), { recursive: true });
+    writeFileSync(join(rootDir, "manifest.json"), JSON.stringify(manifest, null, 2));
+    writeFileSync(join(rootDir, "page-index.json"), JSON.stringify(pageIndex, null, 2));
+    symlinkSync(symlinkTarget, join(rootDir, "pages", symlinkPath));
+
+    const result = spawnSync("tar", ["-czf", archivePath, "-C", rootDir, "."], { encoding: "utf8" });
+    if (result.error || result.status !== 0) {
+      throw new Error(result.error?.message ?? result.stderr.trim() ?? "failed to create test bundle");
+    }
+
+    return readFileSync(archivePath);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(archivePath, { force: true });
+  }
+}
+
 describe("Tool logic", () => {
   let cacheDir: string;
   let cache: LocalCache;
@@ -881,6 +913,113 @@ describe("Tool logic", () => {
       expect(install.content[0].text).toContain("Bundle fallback");
       expect(pageApiCalls).toBe(2);
       expect(cache.readPage("broken", "1.0.0", "missing-page")).toContain("fallback recovered");
+    });
+
+    it("falls back to page fetches when a bundle contains symlink entries", async () => {
+      const manifest: Manifest = {
+        schema_version: "1.0",
+        slug: "unsafe",
+        display_name: "Unsafe Docs",
+        version: "1.0.0",
+        channel: "stable",
+        generated_at: "2026-03-12T00:00:00Z",
+        doc_count: 1,
+        source: null,
+        page_index: {
+          url: "/api/v1/libraries/acme/unsafe/versions/1.0.0/page-index",
+          sha256: null,
+        },
+        profiles: {
+          full: {
+            bundle: {
+              format: "tar.gz",
+              url: "/api/v1/libraries/acme/unsafe/versions/1.0.0/bundles/full",
+              sha256: "",
+            },
+          },
+        },
+        source_policy: {
+          license_name: "MIT",
+          license_status: "verified",
+          mirror_allowed: true,
+          origin_fetch_allowed: true,
+          attribution_required: false,
+        },
+        provenance: {
+          normalizer_version: "2026-03-12",
+          splitter_version: "v1",
+          manifest_checksum: "sha256:unsafe",
+        },
+      };
+      const pageIndex: PageRecord[] = [{
+        page_uid: "guide",
+        bundle_path: "guide.md",
+        path: "guide.md",
+        title: "Guide",
+        url: "https://example.com/guide",
+        checksum: "sha256:guide",
+        bytes: 20,
+        headings: ["Guide"],
+        updated_at: "2026-03-12T00:00:00Z",
+      }];
+      const bundleBytes = createBundleArchiveWithPageSymlink({
+        manifest,
+        pageIndex,
+        symlinkPath: "guide.md",
+        symlinkTarget: "../manifest.json",
+      });
+      manifest.profiles.full!.bundle!.sha256 = createHash("sha256").update(bundleBytes).digest("hex");
+
+      let pageApiCalls = 0;
+      deps.registryClient = {
+        resolve: async () => ({
+          data: {
+            library: {
+              slug: "unsafe",
+              display_name: "Unsafe Docs",
+              aliases: ["unsafe"],
+              homepage_url: "https://example.com",
+              default_version: "1.0.0",
+            },
+            version: {
+              version: "1.0.0",
+              channel: "stable",
+              generated_at: "2026-03-12T00:00:00Z",
+              manifest_checksum: "sha256:unsafe",
+            },
+          },
+          meta: { cursor: null },
+        }),
+        getManifest: async () => ({ data: manifest, meta: { cursor: null } }),
+        downloadBundle: async () => bundleBytes,
+        getAllPageIndex: async () => {
+          pageApiCalls++;
+          return pageIndex;
+        },
+        getPageContent: async () => {
+          pageApiCalls++;
+          return {
+            data: {
+              page_uid: "guide",
+              path: "guide.md",
+              title: "Guide",
+              url: "https://example.com/guide",
+              content_md: "# Guide\n\nPage API fallback recovered from an unsafe bundle.",
+            },
+            meta: { cursor: null },
+          };
+        },
+      } as unknown as ServerDeps["registryClient"];
+
+      const install = await handleInstallDocs(deps, {
+        library: "unsafe",
+        version: "1.0.0",
+      });
+
+      expect(install.content[0].text).toContain("page API fallback");
+      expect(install.content[0].text).toContain("Unsupported bundle entry type");
+      expect(pageApiCalls).toBe(2);
+      expect(cache.readPage("unsafe", "1.0.0", "guide")).toContain("unsafe bundle");
     });
   });
 

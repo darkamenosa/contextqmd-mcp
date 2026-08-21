@@ -5,7 +5,7 @@
  * Skip with SKIP_INTEGRATION=1.
  */
 
-import { spawnSync } from "node:child_process";
+import { create as createArchive } from "tar";
 import { createHash } from "node:crypto";
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -20,7 +20,7 @@ import type { Manifest, PageRecord } from "../lib/types.js";
 const REGISTRY_URL = "http://localhost:3000";
 const skipIntegration = process.env.SKIP_INTEGRATION === "1";
 
-function createBundleArchive({
+async function createBundleArchive({
   manifest,
   pageIndex,
   pages,
@@ -28,7 +28,7 @@ function createBundleArchive({
   manifest: Manifest;
   pageIndex: PageRecord[];
   pages: Record<string, string>;
-}): Buffer {
+}): Promise<Buffer> {
   const rootDir = mkdtempSync(join(tmpdir(), "contextqmd-install-bundle-src-"));
   const archivePath = join(tmpdir(), `contextqmd-install-bundle-${Date.now()}-${Math.random().toString(16).slice(2)}.tar.gz`);
 
@@ -41,10 +41,7 @@ function createBundleArchive({
       writeFileSync(join(rootDir, "pages", filename), content);
     }
 
-    const result = spawnSync("tar", ["-czf", archivePath, "-C", rootDir, "."], { encoding: "utf8" });
-    if (result.error || result.status !== 0) {
-      throw new Error(result.error?.message ?? result.stderr.trim() ?? "failed to create test bundle");
-    }
+    await createArchive({ file: archivePath, cwd: rootDir, gzip: true }, ["."]);
 
     return readFileSync(archivePath);
   } finally {
@@ -122,7 +119,7 @@ describe("Install → Search (bundle-first local flow)", () => {
         manifest_checksum: "sha256:demo",
       },
     };
-    const bundleBytes = createBundleArchive({
+    const bundleBytes = await createBundleArchive({
       manifest,
       pageIndex,
       pages: {

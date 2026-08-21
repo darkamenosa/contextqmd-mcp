@@ -9,7 +9,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { create as createArchive } from "tar";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -28,7 +28,7 @@ import {
 } from "../index.js";
 import type { Manifest, PageRecord } from "../lib/types.js";
 
-function createBundleArchive({
+async function createBundleArchive({
   manifest,
   pageIndex,
   pages,
@@ -36,7 +36,7 @@ function createBundleArchive({
   manifest: Manifest;
   pageIndex: PageRecord[];
   pages: Record<string, string>;
-}): Buffer {
+}): Promise<Buffer> {
   const rootDir = mkdtempSync(join(tmpdir(), "contextqmd-bundle-src-"));
   const archivePath = join(tmpdir(), `contextqmd-bundle-${Date.now()}-${Math.random().toString(16).slice(2)}.tar.gz`);
 
@@ -48,10 +48,7 @@ function createBundleArchive({
       writeFileSync(join(rootDir, "pages", `${pageUid}.md`), content);
     }
 
-    const result = spawnSync("tar", ["-czf", archivePath, "-C", rootDir, "."], { encoding: "utf8" });
-    if (result.error || result.status !== 0) {
-      throw new Error(result.error?.message ?? result.stderr.trim() ?? "failed to create test bundle");
-    }
+    await createArchive({ file: archivePath, cwd: rootDir, gzip: true }, ["."]);
 
     return readFileSync(archivePath);
   } finally {
@@ -290,7 +287,7 @@ describe("Tool logic", () => {
           manifest_checksum: "sha256:manifest",
         },
       };
-      const bundleBytes = createBundleArchive({
+      const bundleBytes = await createBundleArchive({
         manifest,
         pageIndex,
         pages: {
@@ -701,7 +698,7 @@ describe("Tool logic", () => {
         headings: ["Missing Page"],
         updated_at: "2026-03-12T00:00:00Z",
       }];
-      const bundleBytes = createBundleArchive({
+      const bundleBytes = await createBundleArchive({
         manifest,
         pageIndex,
         pages: {},

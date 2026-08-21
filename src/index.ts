@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { list as listArchive, extract as extractArchive } from "tar";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -198,26 +198,41 @@ type BundleArchiveEntry = {
   path: string;
 };
 
-function listBundleEntries(archivePath: string): BundleArchiveEntry[] {
-  const result = spawnSync("tar", ["-tvzf", archivePath], { encoding: "utf8" });
-  if (result.error) {
-    throw new Error(`Failed to inspect bundle archive: ${result.error.message}`);
+function bundleEntryKind(type: string): string {
+  switch (type) {
+    case "File":
+    case "OldFile":
+    case "ContiguousFile":
+      return "-";
+    case "Directory":
+      return "d";
+    case "SymbolicLink":
+      return "l";
+    case "Link":
+      return "h";
+    default:
+      return "?";
   }
-  if (result.status !== 0) {
-    throw new Error(`Failed to inspect bundle archive: ${result.stderr.trim() || "tar exited non-zero"}`);
+}
+
+async function listBundleEntries(archivePath: string): Promise<BundleArchiveEntry[]> {
+  const entries: BundleArchiveEntry[] = [];
+
+  try {
+    await listArchive({
+      file: archivePath,
+      onReadEntry: (entry) => {
+        const path = String(entry.path).replace(/^\.\//, "");
+        if (path.length > 0) {
+          entries.push({ kind: bundleEntryKind(String(entry.type)), path });
+        }
+      },
+    });
+  } catch (error) {
+    throw new Error(`Failed to inspect bundle archive: ${(error as Error).message}`);
   }
 
-  return result.stdout
-    .split("\n")
-    .map(line => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const kind = line[0] ?? "";
-      const parts = line.split(/\s+/);
-      const path = parts.slice(8).join(" ").replace(/^\.\//, "");
-      return { kind, path };
-    })
-    .filter(entry => entry.path.length > 0);
+  return entries;
 }
 
 function ensureSafeBundleEntries(entries: BundleArchiveEntry[]): void {
@@ -238,16 +253,14 @@ function ensureSafeBundleEntries(entries: BundleArchiveEntry[]): void {
   }
 }
 
-function extractBundleArchive(archivePath: string, destinationDir: string): void {
-  const entries = listBundleEntries(archivePath);
+async function extractBundleArchive(archivePath: string, destinationDir: string): Promise<void> {
+  const entries = await listBundleEntries(archivePath);
   ensureSafeBundleEntries(entries);
 
-  const result = spawnSync("tar", ["-xzf", archivePath, "-C", destinationDir], { encoding: "utf8" });
-  if (result.error) {
-    throw new Error(`Failed to extract bundle archive: ${result.error.message}`);
-  }
-  if (result.status !== 0) {
-    throw new Error(`Failed to extract bundle archive: ${result.stderr.trim() || "tar exited non-zero"}`);
+  try {
+    await extractArchive({ file: archivePath, cwd: destinationDir });
+  } catch (error) {
+    throw new Error(`Failed to extract bundle archive: ${(error as Error).message}`);
   }
 }
 
@@ -595,7 +608,7 @@ async function installFromBundle(
 
     writeFileSync(archivePath, bundleBytes);
     mkdirSync(extractionRoot, { recursive: true });
-    extractBundleArchive(archivePath, extractionRoot);
+    await extractBundleArchive(archivePath, extractionRoot);
 
     const stagedDocsDir = resolveExtractedDocsDir(extractionRoot);
     const { pageCount } = validateExtractedBundle(stagedDocsDir);
